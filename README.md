@@ -1,22 +1,19 @@
-# TouchTone Web (PWA)
+# TouchTone
 
-An iPhone-ready Progressive Web App that turns any flat table into a responsive two-octave piano using:
+A simple piano in the browser. Open it and play.
 
-- **MediaPipe HandLandmarker** (`@mediapipe/tasks-vision`) with GPU → CPU fallback
-- **4-corner perspective calibration** (closed-form 8×8 DLT homography matrix)
-- **6-state contact detection** (`IDLE`, `APPROACHING`, `CONTACT_CANDIDATE`, `PRESSED`, `RELEASING`, `LOST_TRACKING`)
-- **Polyphonic Web Audio API piano synthesizer** (Concert Grand, Studio Upright, Intimate Felt + hall convolution reverb + sustain)
-- **Direct touch/slide glissando fallback** + local performance recording & playback
+- Tap, hold or slide on the keys. Several fingers work at once.
+- ◀ ▶ move to lower or higher notes.
+- **Sound** switches between Grand, Bright and Soft.
+- **Sustain** lets notes ring. **Note names** shows or hides the letters.
+- On a computer: `A S D F G H J K L ;` are the white keys, `W E T Y U O P` the black keys.
 
-## Local Development
+Turn a phone sideways for two octaves instead of one.
 
-```powershell
+## Development
+
+```bash
 npm install
 npm run dev
+npm run build
 ```
-
-## Deploy to Vercel
-
-1. Import `https://github.com/yacinelaguel/pianodz` in [Vercel](https://vercel.com/new).
-2. Vercel auto-detects `vercel.json` (`npm run build` → `dist/`).
-3. Open the HTTPS deployment URL on **iPhone Safari** and tap **Share → Add to Home Screen** to install as a fullscreen PWA.

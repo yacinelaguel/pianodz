@@ -1,16 +1,13 @@
 {
-  "name": "touchtone-web",
+  "name": "pianodz",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "iPhone-ready TouchTone Web App (PWA) — Turn any table into a piano using MediaPipe HandLandmarker, 4-corner homography calibration, 6-state contact detection, and Web Audio API synthesis.",
+  "description": "A simple piano in the browser.",
   "scripts": {
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host"
-  },
-  "dependencies": {
-    "@mediapipe/tasks-vision": "^0.10.21"
   },
   "devDependencies": {
     "typescript": "^5.7.3",

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'touchtone-web-v2';
+const CACHE_NAME = 'pianodz-v3';
 const APP_SHELL = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -27,24 +27,7 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin) {
-    // Cache-first for MediaPipe WASM/model CDN files so repeat launches work offline.
-    if (
-      url.hostname.includes('cdn.jsdelivr.net') ||
-      url.hostname.includes('storage.googleapis.com')
-    ) {
-      event.respondWith(
-        caches.open(CACHE_NAME).then(async (cache) => {
-          const cached = await cache.match(event.request);
-          if (cached) return cached;
-          const res = await fetch(event.request);
-          if (res.ok) cache.put(event.request, res.clone());
-          return res;
-        })
-      );
-    }
-    return;
-  }
+  if (url.origin !== self.location.origin) return;
 
   // Network-first for HTML navigation so Vercel updates show immediately on iPhone Safari.
   if (event.request.mode === 'navigate' || event.request.destination === 'document') {

@@ -1,14 +1,17 @@
 {
-  "name": "TouchTone — AR Table Piano",
+  "name": "TouchTone",
   "short_name": "TouchTone",
-  "description": "Turn any flat table into a responsive two-octave piano using MediaPipe HandLandmarker, 4-corner perspective calibration, 6-state contact detection, and Web Audio synthesis.",
+  "description": "A simple piano you can play right away.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "landscape",
+  "orientation": "any",
   "background_color": "#0a0d12",
   "theme_color": "#0a0d12",
-  "categories": ["music", "utilities"],
+  "categories": [
+    "music",
+    "utilities"
+  ],
   "icons": [
     {
       "src": "./icon.svg",
