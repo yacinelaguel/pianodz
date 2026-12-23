@@ -11,6 +11,7 @@ export class HandLandmarkerService {
   private landmarker: HandLandmarker | null = null;
   private isInitializing = false;
   private lastVideoTime = -1;
+  private lastTimestampMs = 0;
   private delegateUsed: 'GPU' | 'CPU' = 'GPU';
 
   getDelegate(): 'GPU' | 'CPU' {
@@ -74,10 +75,13 @@ export class HandLandmarkerService {
     if (video.currentTime === this.lastVideoTime) return null;
     this.lastVideoTime = video.currentTime;
 
+    const safeTs = Math.max(this.lastTimestampMs + 0.1, timestampMs);
+    this.lastTimestampMs = safeTs;
+
     const t0 = performance.now();
     let result: HandLandmarkerResult;
     try {
-      result = this.landmarker.detectForVideo(video, timestampMs);
+      result = this.landmarker.detectForVideo(video, safeTs);
     } catch {
       return null;
     }

@@ -456,7 +456,11 @@ class TouchToneApp {
 
   private handlePointerDown(e: PointerEvent): void {
     this.audio.unlock();
-    this.canvas.setPointerCapture(e.pointerId);
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Some iOS Safari versions throw InvalidStateError on stale pointer IDs
+    }
     const pt = this.pointerToCanvas(e);
 
     if (this.isCalibrating) {
@@ -513,7 +517,7 @@ class TouchToneApp {
       return;
     }
 
-    if (!this.isCalibrating && e.buttons > 0 || e.pointerType === 'touch') {
+    if (!this.isCalibrating && (e.buttons > 0 || e.pointerType === 'touch')) {
       const norm = canvasToNorm(pt.x, pt.y, this.lastViewportRect);
       const kbPos = this.transformer.cameraToKeyboard(norm);
       if (!kbPos) return;

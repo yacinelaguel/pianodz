@@ -1,4 +1,4 @@
-const CACHE_NAME = 'touchtone-web-v1';
+const CACHE_NAME = 'touchtone-web-v2';
 const APP_SHELL = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -43,6 +43,22 @@ self.addEventListener('fetch', (event) => {
         })
       );
     }
+    return;
+  }
+
+  // Network-first for HTML navigation so Vercel updates show immediately on iPhone Safari.
+  if (event.request.mode === 'navigate' || event.request.destination === 'document') {
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match('./index.html'))
+    );
     return;
   }
 
