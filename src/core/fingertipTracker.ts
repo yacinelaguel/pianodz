@@ -10,6 +10,7 @@ import {
   makeFingerId,
   sub3D
 } from './models';
+import { OneEuroFilter } from './oneEuroFilter';
 
 export interface DetectedHand {
   side: HandSide;
@@ -50,24 +51,22 @@ export interface TrackedFingertip {
  * resets velocity on re-entry to prevent jump spikes and phantom strikes.
  */
 export class FingertipTracker {
-  private readonly positionAlpha: number;
   private readonly velocityAlpha: number;
   private readonly maxContinuousGapMs: number;
   private readonly maxJumpDistance: number;
   private readonly outOfFrameTimeoutMs: number;
 
   private readonly lastTips = new Map<string, TrackedFingertip>();
+  private readonly tipFilters = new Map<string, [OneEuroFilter, OneEuroFilter, OneEuroFilter]>();
   private readonly handLastSeenMs = new Map<HandSide, number>();
   private readonly handPresence = new Map<HandSide, HandPresenceState>();
 
   constructor(
-    positionAlpha = 0.62,
     velocityAlpha = 0.55,
     maxContinuousGapMs = 120,
     maxJumpDistance = 0.25,
     outOfFrameTimeoutMs = 180
   ) {
-    this.positionAlpha = positionAlpha;
     this.velocityAlpha = velocityAlpha;
     this.maxContinuousGapMs = maxContinuousGapMs;
     this.maxJumpDistance = maxJumpDistance;
@@ -105,20 +104,35 @@ export class FingertipTracker {
           frame.timestampMs - prev.timestampMs > this.maxContinuousGapMs ||
           distance2D(tip2D, prev.position) > this.maxJumpDistance;
 
-        const smoothedPos: Point2D = isDiscontinuous
-          ? tip2D
-          : {
-              x: prev.position.x + this.positionAlpha * (tip.x - prev.position.x),
-              y: prev.position.y + this.positionAlpha * (tip.y - prev.position.y)
-            };
-
-        const smoothedDepth = isDiscontinuous
-          ? tip.z
-          : prev.relativeDepth + this.positionAlpha * (tip.z - prev.relativeDepth);
-
         const dtSec = isDiscontinuous
           ? 1 / 30
           : Math.max(1, frame.timestampMs - prev.timestampMs) / 1000;
+
+        let filters = this.tipFilters.get(id.stableKey);
+        if (!filters) {
+          filters = [
+            new OneEuroFilter(1.6, 0.08),
+            new OneEuroFilter(1.6, 0.08),
+            new OneEuroFilter(1.4, 0.06)
+          ];
+          this.tipFilters.set(id.stableKey, filters);
+        }
+
+        let smoothedPos: Point2D;
+        let smoothedDepth: number;
+        if (isDiscontinuous) {
+          filters[0].reset(tip.x);
+          filters[1].reset(tip.y);
+          filters[2].reset(tip.z);
+          smoothedPos = tip2D;
+          smoothedDepth = tip.z;
+        } else {
+          smoothedPos = {
+            x: filters[0].filter(tip.x, dtSec),
+            y: filters[1].filter(tip.y, dtSec)
+          };
+          smoothedDepth = filters[2].filter(tip.z, dtSec);
+        }
 
         const rawVx = isDiscontinuous ? 0 : (smoothedPos.x - prev.position.x) / dtSec;
         const rawVy = isDiscontinuous ? 0 : (smoothedPos.y - prev.position.y) / dtSec;
@@ -162,7 +176,9 @@ export class FingertipTracker {
           if (gap > this.outOfFrameTimeoutMs) {
             this.handPresence.set(side, 'OUT_OF_FRAME');
             for (const spec of FINGER_SPECS) {
-              this.lastTips.delete(`${side}_${spec.type}`);
+              const key = `${side}_${spec.type}`;
+              this.lastTips.delete(key);
+              this.tipFilters.delete(key);
             }
           } else {
             this.handPresence.set(side, 'TEMPORARILY_MISSING');
@@ -173,6 +189,7 @@ export class FingertipTracker {
 
     for (const [key, tip] of this.lastTips.entries()) {
       if (!seenKeys.has(key) && frame.timestampMs - tip.timestampMs > this.outOfFrameTimeoutMs) {
+        this.tipFilters.delete(key);
         this.lastTips.delete(key);
       }
     }
@@ -186,6 +203,7 @@ export class FingertipTracker {
 
   reset(): void {
     this.lastTips.clear();
+    this.tipFilters.clear();
     this.handLastSeenMs.clear();
     this.handPresence.clear();
   }
