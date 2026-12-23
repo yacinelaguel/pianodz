@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.vercel/
+Microsoft/
+*.local
+.DS_Store
+Thumbs.db

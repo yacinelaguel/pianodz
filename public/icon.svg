@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="TouchTone">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111827" />
+      <stop offset="100%" stop-color="#05070b" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#22c55e" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="76" y="138" width="360" height="236" rx="26" fill="#0f172a" stroke="url(#accent)" stroke-width="8" />
+  <rect x="104" y="164" width="68" height="184" rx="10" fill="#f8fafc" />
+  <rect x="180" y="164" width="68" height="184" rx="10" fill="#f8fafc" />
+  <rect x="256" y="164" width="68" height="184" rx="10" fill="#f8fafc" />
+  <rect x="332" y="164" width="68" height="184" rx="10" fill="#f8fafc" />
+  <rect x="155" y="164" width="42" height="114" rx="8" fill="#0b1120" />
+  <rect x="231" y="164" width="42" height="114" rx="8" fill="#0b1120" />
+  <rect x="307" y="164" width="42" height="114" rx="8" fill="#0b1120" />
+  <circle cx="290" cy="306" r="18" fill="url(#accent)" opacity="0.92" />
+</svg>

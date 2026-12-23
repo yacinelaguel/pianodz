@@ -1,0 +1,149 @@
+import {
+  FINGER_SPECS,
+  type FingerId,
+  type HandSide,
+  type Point2D,
+  type Point3D,
+  clamp,
+  distance2D,
+  magnitude3D,
+  makeFingerId,
+  sub3D
+} from './models';
+
+export interface DetectedHand {
+  side: HandSide;
+  confidence: number;
+  imageLandmarks: Point3D[];
+}
+
+export interface HandTrackingFrame {
+  timestampMs: number;
+  hands: DetectedHand[];
+  inferenceTimeMs: number;
+}
+
+export interface TrackedFingertip {
+  fingerId: FingerId;
+  position: Point2D;
+  previousPosition: Point2D;
+  relativeDepth: number;
+  previousDepth: number;
+  velocityY: number;
+  velocityX: number;
+  depthVelocity: number;
+  extensionRatio: number;
+  confidence: number;
+  timestampMs: number;
+}
+
+/**
+ * Converts raw MediaPipe 21-landmark frames into temporally smoothed fingertip kinematics.
+ * Applies exponential moving average (EMA) smoothing and rejects velocity spikes after dropouts.
+ */
+export class FingertipTracker {
+  private readonly positionAlpha: number;
+  private readonly velocityAlpha: number;
+  private readonly maxContinuousGapMs: number;
+  private readonly maxJumpDistance: number;
+  private readonly lastTips = new Map<string, TrackedFingertip>();
+
+  constructor(
+    positionAlpha = 0.62,
+    velocityAlpha = 0.55,
+    maxContinuousGapMs = 120,
+    maxJumpDistance = 0.25
+  ) {
+    this.positionAlpha = positionAlpha;
+    this.velocityAlpha = velocityAlpha;
+    this.maxContinuousGapMs = maxContinuousGapMs;
+    this.maxJumpDistance = maxJumpDistance;
+  }
+
+  update(frame: HandTrackingFrame): TrackedFingertip[] {
+    const output: TrackedFingertip[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const hand of frame.hands) {
+      if (hand.imageLandmarks.length < 21) continue;
+
+      for (const spec of FINGER_SPECS) {
+        const id = makeFingerId(hand.side, spec.type);
+        seenKeys.add(id.stableKey);
+
+        const tip = hand.imageLandmarks[spec.tipLandmarkIndex];
+        const dip = hand.imageLandmarks[spec.dipLandmarkIndex];
+        const pip = hand.imageLandmarks[spec.pipLandmarkIndex];
+        const prev = this.lastTips.get(id.stableKey);
+
+        const tip2D: Point2D = { x: tip.x, y: tip.y };
+        const isDiscontinuous =
+          !prev ||
+          frame.timestampMs - prev.timestampMs > this.maxContinuousGapMs ||
+          distance2D(tip2D, prev.position) > this.maxJumpDistance;
+
+        const smoothedPos: Point2D = isDiscontinuous
+          ? tip2D
+          : {
+              x: prev.position.x + this.positionAlpha * (tip.x - prev.position.x),
+              y: prev.position.y + this.positionAlpha * (tip.y - prev.position.y)
+            };
+
+        const smoothedDepth = isDiscontinuous
+          ? tip.z
+          : prev.relativeDepth + this.positionAlpha * (tip.z - prev.relativeDepth);
+
+        const dtSec = isDiscontinuous
+          ? 1 / 30
+          : Math.max(1, frame.timestampMs - prev.timestampMs) / 1000;
+
+        const rawVx = isDiscontinuous ? 0 : (smoothedPos.x - prev.position.x) / dtSec;
+        const rawVy = isDiscontinuous ? 0 : (smoothedPos.y - prev.position.y) / dtSec;
+        const rawVz = isDiscontinuous ? 0 : (smoothedDepth - prev.relativeDepth) / dtSec;
+
+        const vx = isDiscontinuous ? 0 : prev.velocityX + this.velocityAlpha * (rawVx - prev.velocityX);
+        const vy = isDiscontinuous ? 0 : prev.velocityY + this.velocityAlpha * (rawVy - prev.velocityY);
+        const vz = isDiscontinuous ? 0 : prev.depthVelocity + this.velocityAlpha * (rawVz - prev.depthVelocity);
+
+        const tracked: TrackedFingertip = {
+          fingerId: id,
+          position: smoothedPos,
+          previousPosition: isDiscontinuous ? smoothedPos : prev.position,
+          relativeDepth: smoothedDepth,
+          previousDepth: isDiscontinuous ? smoothedDepth : prev.relativeDepth,
+          velocityY: vy,
+          velocityX: vx,
+          depthVelocity: vz,
+          extensionRatio: computeExtensionRatio(pip, dip, tip),
+          confidence: hand.confidence,
+          timestampMs: frame.timestampMs
+        };
+
+        this.lastTips.set(id.stableKey, tracked);
+        output.push(tracked);
+      }
+    }
+
+    for (const [key, tip] of this.lastTips.entries()) {
+      if (!seenKeys.has(key) && frame.timestampMs - tip.timestampMs > 350) {
+        this.lastTips.delete(key);
+      }
+    }
+
+    return output;
+  }
+
+  reset(): void {
+    this.lastTips.clear();
+  }
+}
+
+export function computeExtensionRatio(pip: Point3D, dip: Point3D, tip: Point3D): number {
+  const v1 = sub3D(pip, dip);
+  const v2 = sub3D(tip, dip);
+  const denom = magnitude3D(v1) * magnitude3D(v2);
+  if (denom < 1e-6) return 1;
+  const dot = v1.x * v2.x + v1.y * v2.y + v1.z * v2.z;
+  const cosTheta = clamp(dot / denom, -1, 1);
+  return clamp(Math.acos(cosTheta) / Math.PI, 0, 1);
+}
