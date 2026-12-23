@@ -3,47 +3,68 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <meta name="theme-color" content="#0a0d12" />
+    <meta name="theme-color" content="#06090f" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="TouchTone" />
-    <meta name="description" content="A simple piano you can play right away." />
+    <meta name="description" content="Air-piano powered by hand tracking with fixed notes per finger." />
     <link rel="manifest" href="./manifest.json" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" href="./icon.svg" />
-    <title>TouchTone</title>
+    <title>TouchTone Studio</title>
   </head>
   <body>
-    <header class="bar">
-      <div class="group" role="group" aria-label="Octave">
-        <button id="lower" aria-label="Lower notes">◀</button>
-        <span id="range" aria-live="polite"></span>
-        <button id="higher" aria-label="Higher notes">▶</button>
+    <header class="studio-bar">
+      <div class="bar-group">
+        <span class="brand">TouchTone</span>
+        <button id="lower" class="pill-btn" aria-label="Lower octave">◀</button>
+        <span id="range" class="range-pill" aria-live="polite">C4–C5</span>
+        <button id="higher" class="pill-btn" aria-label="Higher octave">▶</button>
       </div>
-      <button id="mode">Camera</button>
-      <button id="test">Test Sound</button>
-      <span id="audio-status" role="status"></span>
-      <button id="sound"></button>
-      <button id="sustain" aria-pressed="false">Sustain</button>
-      <button id="names" aria-pressed="true">Note names</button>
+      <div class="bar-group">
+        <button id="sound" class="pill-btn">Grand</button>
+        <button id="sustain" class="pill-btn" aria-pressed="false">Sustain</button>
+        <button id="test" class="pill-btn">Test</button>
+        <button id="mode" class="pill-btn primary">Keys</button>
+        <span class="status-chip" role="status">
+          <span id="audio-dot" class="status-dot wait"></span>
+          <span id="audio-status">Locked</span>
+        </span>
+      </div>
     </header>
-    <main id="piano" aria-label="Piano keyboard" hidden></main>
+
+    <div id="note-toast" aria-live="polite"></div>
+
     <section id="camera" hidden>
-      <div class="bar">
-        <button id="cam-relock">Relock surface</button>
-        <button id="cam-black" aria-pressed="false">Black keys</button>
-        <label>Sensitivity <input id="cam-sense" type="range" min="1" max="3" step="0.5" value="2" /></label>
+      <div class="cam-overlay-top">
+        <div class="bar-group">
+          <button id="cam-move" class="pill-btn" aria-pressed="false">Move</button>
+          <button id="cam-reset" class="pill-btn">Center</button>
+          <label class="cam-chip sense-wrap">
+            <span>Sensitivity</span>
+            <input id="cam-sense" type="range" min="1" max="3" step="0.25" value="2" />
+          </label>
+        </div>
+        <p id="cam-hint" class="cam-chip" aria-live="polite"></p>
       </div>
-      <p id="cam-hint" aria-live="polite"></p>
-      <p id="cam-played" aria-live="polite"></p>
       <canvas id="cam-view"></canvas>
       <p id="cam-debug"></p>
     </section>
+
+    <main id="piano" aria-label="Piano keyboard" hidden></main>
+
+    <footer id="finger-dock" hidden aria-label="Fixed finger notes"></footer>
+
     <div id="start">
-      <button id="go">Start Camera &amp; Sound</button>
-      <button id="go-keys">Keys only</button>
+      <div class="start-card">
+        <h1>TouchTone Studio</h1>
+        <p>Every finger owns one fixed note. Move, resize, and tilt the floating keyboard right with your hands.</p>
+        <button id="go">Start Camera Piano</button>
+        <button id="go-keys">Use On-Screen Keys</button>
+      </div>
     </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
