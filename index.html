@@ -21,11 +21,22 @@
         <span id="range" aria-live="polite"></span>
         <button id="higher" aria-label="Higher notes">▶</button>
       </div>
+      <button id="cam-open">Camera</button>
       <button id="sound"></button>
       <button id="sustain" aria-pressed="false">Sustain</button>
       <button id="names" aria-pressed="true">Note names</button>
     </header>
     <main id="piano" aria-label="Piano keyboard"></main>
+    <section id="camera" hidden>
+      <div class="bar">
+        <button id="cam-close">Close</button>
+        <button id="cam-relock">Relock surface</button>
+        <button id="cam-black" aria-pressed="false">Black keys</button>
+        <label>Sensitivity <input id="cam-sense" type="range" min="1" max="3" step="0.5" value="2" /></label>
+      </div>
+      <p id="cam-hint" aria-live="polite"></p>
+      <canvas id="cam-view"></canvas>
+    </section>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

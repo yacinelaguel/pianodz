@@ -1,4 +1,5 @@
 import './style.css';
+import { setupCamera } from './camera';
 import { PianoAudioEngine } from './core/audioEngine';
 import { InstrumentVoice } from './core/models';
 import { PianoKeyboard, type PianoKey } from './core/pianoKeyboard';
@@ -158,6 +159,13 @@ toggle('names', (on) => piano.classList.toggle('no-names', !on));
 
 showSound();
 render();
+
+const camera = setupCamera({ octave: () => startOctave, press, release });
+byId('cam-open').addEventListener('click', () => {
+  releaseAll();
+  audio.unlock();
+  camera.open();
+});
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {

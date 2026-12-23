@@ -10,6 +10,10 @@ A simple piano in the browser. Open it and play.
 
 Turn a phone sideways for two octaves instead of one.
 
+## Camera piano
+
+Tap **Camera**, then tap the four corners of your keyboard area: far left, far right, near right, near left. Set the camera still, looking down at about 45 degrees. The corners stay locked until you tap **Relock surface**. Needs HTTPS (or localhost) and internet to load hand tracking.
+
 ## Development
 
 ```bash
