@@ -28,17 +28,17 @@ export function createContactConfig(sensitivity = 1.0): ContactConfig {
   const s = clamp(sensitivity, 0.5, 1.5);
   const inv = 1.0 / s;
   return {
-    approachVelocityY: 0.22 * inv,
-    impactDecelerationThreshold: 2.6 * inv,
+    approachVelocityY: 0.2 * inv,
+    impactDecelerationThreshold: 2.3 * inv,
     minConfidence: 0.45,
-    releaseVelocityY: -0.18,
-    releaseLiftDisplacement: 0.024,
-    confirmCandidateMs: 22,
-    minHoldMs: 45,
-    retriggerCooldownMs: 55,
+    releaseVelocityY: clamp(-0.13 * (1 / Math.sqrt(s)), -0.18, -0.08),
+    releaseLiftDisplacement: clamp(0.015 * inv, 0.009, 0.024),
+    confirmCandidateMs: Math.round(clamp(18 * inv, 12, 30)),
+    minHoldMs: Math.round(clamp(32 * inv, 22, 48)),
+    retriggerCooldownMs: Math.round(clamp(28 * inv, 16, 48)),
     lostTrackingTimeoutMs: 160,
     maxLateralSlideVelocity: 0.9,
-    minContactScore: clamp(0.52 - (s - 1.0) * 0.14, 0.32, 0.72)
+    minContactScore: clamp(0.5 - (s - 1.0) * 0.14, 0.32, 0.7)
   };
 }
 
@@ -52,6 +52,8 @@ export interface FingerContactStatus {
   decelerationY: number;
   isInsideKeyboard: boolean;
   lastStateChangeMs: number;
+  retriggerCount: number;
+  releaseReason: string;
 }
 
 export interface ContactStartEvent {
@@ -73,13 +75,10 @@ export interface ContactEndEvent {
 export type ContactEvent = ContactStartEvent | ContactEndEvent;
 
 /**
- * Per-finger 6-state contact detection state machine fusing:
- *  1. Downward fingertip velocity (image-space approach)
- *  2. Sharp deceleration impulse (rigid table stops downward finger motion)
- *  3. Relative landmark depth trend (z-axis approach)
- *  4. Finger curl/articulation ratio (DIP-PIP-TIP angle)
- *  5. Surface boundary containment (homography-projected position inside keyboard)
- *  6. Temporal confirmation (CONTACT_CANDIDATE debounce), positional lift release, and cooldown
+ * Per-finger 6-state contact detection engine redesigned for natural repeated notes:
+ *  - Tracks deepest resting contact Y (`pressBaselineY`) so small lifts release accurately.
+ *  - Supports instant same-key retriggering (RELEASING -> APPROACHING on fresh downward stroke).
+ *  - Prevents sustained resting fingers from emitting duplicate triggers.
  */
 export class FingerContactStateMachine {
   readonly fingerId: FingerId;
@@ -90,12 +89,14 @@ export class FingerContactStateMachine {
   private lastVelocityY = 0;
   private lastDecelY = 0;
   private peakApproachVelocityY = 0;
-  private pressStartY = 0;
+  private pressBaselineY = 0;
   private lastReleaseMs = -10_000;
   private lastCameraPos: Point2D = { x: 0, y: 0 };
   private lastKeyboardPos: Point2D | null = null;
   private lastContactScore = 0;
   private lastInside = false;
+  private retriggerCount = 0;
+  private lastReleaseReason = '';
 
   constructor(fingerId: FingerId, config: ContactConfig = createContactConfig(1.0)) {
     this.fingerId = fingerId;
@@ -120,7 +121,9 @@ export class FingerContactStateMachine {
       velocityY: this.lastVelocityY,
       decelerationY: this.lastDecelY,
       isInsideKeyboard: this.lastInside,
-      lastStateChangeMs: this.lastStateChangeMs
+      lastStateChangeMs: this.lastStateChangeMs,
+      retriggerCount: this.retriggerCount,
+      releaseReason: this.lastReleaseReason
     };
   }
 
@@ -178,27 +181,17 @@ export class FingerContactStateMachine {
         }
 
         const sharpStop =
-          decelY >= this.config.impactDecelerationThreshold && tip.velocityY < prevVy * 0.65;
+          decelY >= this.config.impactDecelerationThreshold && tip.velocityY < prevVy * 0.68;
         const zeroCross =
-          prevVy >= this.config.approachVelocityY * 0.6 &&
-          tip.velocityY <= this.config.approachVelocityY * 0.25;
+          prevVy >= this.config.approachVelocityY * 0.55 &&
+          tip.velocityY <= this.config.approachVelocityY * 0.28;
 
         if (sharpStop || zeroCross) {
           this.transition('CONTACT_CANDIDATE', tip.timestampMs);
           const unmistakableStrike =
-            sharpStop && score >= Math.min(0.92, this.config.minContactScore + 0.16);
+            sharpStop && score >= Math.min(0.9, this.config.minContactScore + 0.14);
           if (unmistakableStrike && keyboardPos) {
-            this.pressStartY = tip.position.y;
-            const mappedVelocity = this.mapTapVelocity(this.peakApproachVelocityY);
-            this.transition('PRESSED', tip.timestampMs);
-            return {
-              type: 'contactStart',
-              fingerId: this.fingerId,
-              keyboardPosition: keyboardPos,
-              velocity: mappedVelocity,
-              confidence: score,
-              timestampMs: tip.timestampMs
-            };
+            return this.emitPress(tip, keyboardPos, score);
           }
         }
         return null;
@@ -214,17 +207,7 @@ export class FingerContactStateMachine {
           tip.velocityY <= this.config.approachVelocityY * 0.45 &&
           keyboardPos
         ) {
-          this.pressStartY = tip.position.y;
-          const mappedVelocity = this.mapTapVelocity(this.peakApproachVelocityY);
-          this.transition('PRESSED', tip.timestampMs);
-          return {
-            type: 'contactStart',
-            fingerId: this.fingerId,
-            keyboardPosition: keyboardPos,
-            velocity: mappedVelocity,
-            confidence: Math.max(score, this.config.minContactScore),
-            timestampMs: tip.timestampMs
-          };
+          return this.emitPress(tip, keyboardPos, Math.max(score, this.config.minContactScore));
         }
         if (elapsedInState > 140) {
           this.transition('IDLE', tip.timestampMs);
@@ -232,12 +215,16 @@ export class FingerContactStateMachine {
         return null;
 
       case 'PRESSED': {
+        if (tip.position.y > this.pressBaselineY) {
+          this.pressBaselineY = tip.position.y;
+        }
         if (elapsedInState < this.config.minHoldMs) return null;
-        const liftingFast = tip.velocityY <= this.config.releaseVelocityY;
+        const liftingUp = tip.velocityY <= this.config.releaseVelocityY;
         const liftedByPosition =
-          this.pressStartY - tip.position.y >= this.config.releaseLiftDisplacement;
+          this.pressBaselineY - tip.position.y >= this.config.releaseLiftDisplacement;
         const exitedArea = !inside;
-        if (liftingFast || liftedByPosition || exitedArea) {
+        if (liftingUp || liftedByPosition || exitedArea) {
+          this.lastReleaseReason = exitedArea ? 'exit' : liftingUp ? 'vel_lift' : 'pos_lift';
           this.transition('RELEASING', tip.timestampMs);
           this.lastReleaseMs = tip.timestampMs;
           return {
@@ -250,12 +237,41 @@ export class FingerContactStateMachine {
         return null;
       }
 
-      case 'RELEASING':
-        if (tip.velocityY >= -0.05 || elapsedInState > 45) {
+      case 'RELEASING': {
+        const startingNewStrike =
+          inside &&
+          tip.velocityY >= this.config.approachVelocityY * 0.85 &&
+          Math.abs(tip.velocityX) < this.config.maxLateralSlideVelocity;
+        if (startingNewStrike) {
+          this.peakApproachVelocityY = tip.velocityY;
+          this.retriggerCount++;
+          this.transition('APPROACHING', tip.timestampMs);
+          return null;
+        }
+        if (tip.velocityY >= -0.04 || elapsedInState > 36) {
           this.transition('IDLE', tip.timestampMs);
         }
         return null;
+      }
     }
+  }
+
+  private emitPress(
+    tip: TrackedFingertip,
+    keyboardPos: Point2D,
+    confidence: number
+  ): ContactStartEvent {
+    this.pressBaselineY = tip.position.y;
+    const mappedVelocity = this.mapTapVelocity(this.peakApproachVelocityY);
+    this.transition('PRESSED', tip.timestampMs);
+    return {
+      type: 'contactStart',
+      fingerId: this.fingerId,
+      keyboardPosition: keyboardPos,
+      velocity: mappedVelocity,
+      confidence,
+      timestampMs: tip.timestampMs
+    };
   }
 
   checkTimeout(nowMs: number): ContactEvent | null {
@@ -276,16 +292,19 @@ export class FingerContactStateMachine {
     this.lastVelocityY = 0;
     this.lastDecelY = 0;
     this.peakApproachVelocityY = 0;
-    this.pressStartY = 0;
+    this.pressBaselineY = 0;
     this.lastReleaseMs = -10_000;
     this.lastCameraPos = { x: 0, y: 0 };
     this.lastKeyboardPos = null;
     this.lastContactScore = 0;
     this.lastInside = false;
+    this.retriggerCount = 0;
+    this.lastReleaseReason = '';
   }
 
   private transitionToLost(timestampMs: number): ContactEvent | null {
     const wasPressed = this.state === 'PRESSED';
+    this.lastReleaseReason = wasPressed ? 'lost' : '';
     this.transition('LOST_TRACKING', timestampMs);
     this.lastContactScore = 0;
     if (wasPressed) {
