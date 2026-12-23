@@ -3,6 +3,7 @@ import { SurfaceTransformer, getCorners } from '../core/homography';
 import { PianoKeyboard, type PianoKey } from '../core/pianoKeyboard';
 import { type ContactState, type FingerContactStatus } from '../core/contactDetection';
 import { type DetectedHand } from '../core/fingertipTracker';
+import { type TrackingState } from '../vision/surfaceTracker';
 
 export const HAND_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 4],
@@ -31,6 +32,9 @@ export interface RenderOptions {
   hands: readonly DetectedHand[];
   fingerStatuses: readonly FingerContactStatus[];
   isCalibrating: boolean;
+  isLocked: boolean;
+  trackingState: TrackingState;
+  trackingConfidence: number;
   draggingCornerIndex: number | null;
   showLabels: boolean;
   showSkeleton: boolean;
@@ -116,16 +120,16 @@ export class OverlayRenderer {
 
     if (!opts.hasCamera) {
       const grad = ctx.createLinearGradient(0, 0, 0, this.cssHeight);
-      grad.addColorStop(0, '#0f172a');
-      grad.addColorStop(1, '#05070b');
+      grad.addColorStop(0, '#070a10');
+      grad.addColorStop(1, '#030508');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, this.cssWidth, this.cssHeight);
     }
 
-    // 1. Perspective-warped piano keys
+    // 1. Perspective-warped dedicated digital piano keys
     this.drawPerspectiveKeyboard(opts, rect);
 
-    // 2. Calibrated quad outline & handles (always subtle border in play mode, bright handles in calibrate mode)
+    // 2. Calibrated quad outline & handles (bright in calibrate mode, subtle status border when playing)
     this.drawCalibrationQuad(opts, rect);
 
     // 3. Hand skeleton & 6-state fingertip markers
@@ -138,9 +142,17 @@ export class OverlayRenderer {
   }
 
   private drawPerspectiveKeyboard(opts: RenderOptions, rect: VideoViewportRect): void {
-    const { transformer, keyboard, activeNotes, showLabels, hasCamera } = opts;
-    const whiteAlpha = hasCamera ? 0.80 : 0.96;
-    const blackAlpha = hasCamera ? 0.90 : 0.98;
+    const { transformer, keyboard, activeNotes, showLabels, hasCamera, trackingState } = opts;
+    const ctx = this.ctx;
+    const isDegraded = hasCamera && (trackingState === 'REACQUIRING' || trackingState === 'LOST');
+    const whiteAlpha = isDegraded ? 0.56 : hasCamera ? 0.84 : 0.99;
+    const blackAlpha = isDegraded ? 0.65 : hasCamera ? 0.93 : 1.0;
+
+    // Subtle felt rail strip along the top edge of the keyboard
+    const railTL = transformer.keyboardToCamera({ x: 0, y: 0 });
+    const railTR = transformer.keyboardToCamera({ x: 1, y: 0 });
+    const railBR = transformer.keyboardToCamera({ x: 1, y: 0.032 });
+    const railBL = transformer.keyboardToCamera({ x: 0, y: 0.032 });
 
     // White keys first
     for (const key of keyboard.whiteKeys) {
@@ -150,33 +162,42 @@ export class OverlayRenderer {
 
       this.traceQuad(quad);
       if (isActive) {
-        this.ctx.fillStyle = 'rgba(56, 189, 248, 0.92)';
+        const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
+        g.addColorStop(0, 'rgba(125, 211, 252, 0.96)');
+        g.addColorStop(1, 'rgba(14, 165, 233, 0.92)');
+        ctx.fillStyle = g;
       } else {
-        this.ctx.fillStyle = `rgba(248, 250, 252, ${whiteAlpha})`;
+        const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
+        g.addColorStop(0, `rgba(226, 232, 240, ${whiteAlpha})`);
+        g.addColorStop(0.18, `rgba(248, 250, 252, ${whiteAlpha})`);
+        g.addColorStop(0.88, `rgba(241, 245, 249, ${whiteAlpha})`);
+        g.addColorStop(1, `rgba(203, 213, 225, ${whiteAlpha})`);
+        ctx.fillStyle = g;
       }
-      this.ctx.fill();
+      ctx.fill();
 
-      this.ctx.lineWidth = isActive ? 2.2 : 1.1;
-      this.ctx.strokeStyle = isActive ? '#e0f2fe' : 'rgba(15, 23, 42, 0.45)';
-      this.ctx.stroke();
+      ctx.lineWidth = isActive ? 2.2 : 1.1;
+      ctx.strokeStyle = isActive ? '#e0f2fe' : 'rgba(15, 23, 42, 0.55)';
+      ctx.stroke();
 
       if (showLabels) {
         const labelPos = transformer.keyboardToCamera({
           x: (key.left + key.right) * 0.5,
-          y: 0.86
+          y: 0.87
         });
         if (labelPos) {
           const p = normToCanvas(labelPos, rect);
-          this.ctx.font = `600 ${Math.max(10, Math.round(rect.width * 0.015))}px system-ui, -apple-system, sans-serif`;
-          this.ctx.textAlign = 'center';
-          this.ctx.textBaseline = 'middle';
-          this.ctx.fillStyle = isActive ? '#051923' : key.noteName === 'C' ? '#0284c7' : '#334155';
-          this.ctx.fillText(key.noteName === 'C' ? key.label : key.noteName, p.x, p.y);
+          const fontSize = Math.max(10, Math.min(18, Math.round((rect.width / (keyboard.whiteKeys.length || 14)) * 0.3)));
+          ctx.font = `${key.noteName === 'C' ? '700' : '600'} ${fontSize}px system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = isActive ? '#021520' : key.noteName === 'C' ? '#0284c7' : '#475569';
+          ctx.fillText(key.noteName === 'C' ? key.label : key.noteName, p.x, p.y);
         }
       }
     }
 
-    // Black keys on top (z-order priority)
+    // Black keys on top (strict z-order priority)
     for (const key of keyboard.blackKeys) {
       const isActive = activeNotes.has(key.midiNote);
       const quad = this.projectKeyQuad(key, transformer, rect);
@@ -184,15 +205,45 @@ export class OverlayRenderer {
 
       this.traceQuad(quad);
       if (isActive) {
-        this.ctx.fillStyle = 'rgba(34, 197, 94, 0.96)';
+        const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
+        g.addColorStop(0, 'rgba(74, 222, 128, 0.98)');
+        g.addColorStop(1, 'rgba(22, 163, 74, 0.96)');
+        ctx.fillStyle = g;
       } else {
-        this.ctx.fillStyle = `rgba(15, 23, 42, ${blackAlpha})`;
+        const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
+        g.addColorStop(0, `rgba(15, 23, 42, ${blackAlpha})`);
+        g.addColorStop(0.75, `rgba(2, 6, 23, ${blackAlpha})`);
+        g.addColorStop(1, `rgba(51, 65, 85, ${blackAlpha})`);
+        ctx.fillStyle = g;
       }
-      this.ctx.fill();
+      ctx.fill();
 
-      this.ctx.lineWidth = isActive ? 2 : 1;
-      this.ctx.strokeStyle = isActive ? '#dcfce7' : 'rgba(255, 255, 255, 0.16)';
-      this.ctx.stroke();
+      ctx.lineWidth = isActive ? 2 : 1;
+      ctx.strokeStyle = isActive ? '#dcfce7' : 'rgba(255, 255, 255, 0.18)';
+      ctx.stroke();
+
+      // Subtle glossy bottom bevel on black keys
+      if (!isActive) {
+        const b1 = transformer.keyboardToCamera({ x: key.left + (key.right - key.left) * 0.15, y: key.bottom - 0.045 });
+        const b2 = transformer.keyboardToCamera({ x: key.right - (key.right - key.left) * 0.15, y: key.bottom - 0.045 });
+        if (b1 && b2) {
+          const p1 = normToCanvas(b1, rect);
+          const p2 = normToCanvas(b2, rect);
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Crisp red acoustic felt strip along top of keys
+    if (railTL && railTR && railBR && railBL) {
+      this.traceQuad([railTL, railTR, railBR, railBL].map((p) => normToCanvas(p, rect)));
+      ctx.fillStyle = isDegraded ? 'rgba(239, 68, 68, 0.65)' : 'rgba(153, 27, 27, 0.78)';
+      ctx.fill();
     }
   }
 
@@ -201,28 +252,33 @@ export class OverlayRenderer {
     const quality = opts.transformer.quality;
     const ctx = this.ctx;
 
+    let strokeColor = 'rgba(56, 189, 248, 0.35)';
+    if (opts.isCalibrating) {
+      strokeColor = quality.isValid ? '#38bdf8' : '#ef4444';
+    } else if (opts.hasCamera) {
+      if (opts.trackingState === 'LOST') strokeColor = '#ef4444';
+      else if (opts.trackingState === 'REACQUIRING') strokeColor = '#f59e0b';
+      else if (opts.trackingState === 'COMPENSATED') strokeColor = 'rgba(34, 197, 94, 0.7)';
+      else if (opts.isLocked) strokeColor = 'rgba(56, 189, 248, 0.42)';
+    }
+
     ctx.save();
     this.traceQuad(corners);
-    ctx.lineWidth = opts.isCalibrating ? 2.8 : 1.5;
-    ctx.strokeStyle = opts.isCalibrating
-      ? quality.isValid
-        ? '#38bdf8'
-        : '#ef4444'
-      : 'rgba(56, 189, 248, 0.45)';
+    ctx.lineWidth = opts.isCalibrating ? 2.8 : opts.trackingState === 'LOST' ? 3 : 1.5;
+    ctx.strokeStyle = strokeColor;
     if (opts.isCalibrating) ctx.setLineDash([8, 6]);
     ctx.stroke();
     ctx.restore();
 
     if (!opts.isCalibrating) return;
 
-    // Subtle shaded guide outside active surface
     corners.forEach((p, idx) => {
       const isDragging = opts.draggingCornerIndex === idx;
-      const radius = isDragging ? 24 : 19;
+      const radius = isDragging ? 26 : 21;
 
       ctx.beginPath();
-      ctx.arc(p.x, p.y, radius + 6, 0, Math.PI * 2);
-      ctx.fillStyle = isDragging ? 'rgba(56, 189, 248, 0.28)' : 'rgba(15, 23, 42, 0.42)';
+      ctx.arc(p.x, p.y, radius + 7, 0, Math.PI * 2);
+      ctx.fillStyle = isDragging ? 'rgba(56, 189, 248, 0.32)' : 'rgba(15, 23, 42, 0.46)';
       ctx.fill();
 
       ctx.beginPath();
@@ -262,16 +318,15 @@ export class OverlayRenderer {
         const p = normToCanvas(pts[i], rect);
         ctx.beginPath();
         ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(248, 250, 252, 0.7)';
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
         ctx.fill();
       }
 
-      // Draw crisp L / R hand badge near wrist landmark 0
       const wrist = normToCanvas(pts[0], rect);
       const badgeLabel = hand.side === 'LEFT' ? 'L' : 'R';
       ctx.beginPath();
       ctx.arc(wrist.x, wrist.y, 10, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
       ctx.fill();
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = hand.side === 'LEFT' ? '#38bdf8' : '#22c55e';

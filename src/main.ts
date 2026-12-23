@@ -16,17 +16,27 @@ import {
 } from './core/fingertipTracker';
 import {
   DEFAULT_CALIBRATION,
-  SurfaceTransformer,
+  FULL_SURFACE_CALIBRATION,
+  cloneCalibration,
+  computeFullSurfaceCalibration,
   getCorners
 } from './core/homography';
 import { InstrumentVoice, clamp, midiToNoteLabel, type Point2D } from './core/models';
 import { PianoKeyboard } from './core/pianoKeyboard';
 import { PianoMapper, type PianoNoteEvent } from './core/pianoMapper';
 import {
+  createSurfaceProfile,
+  evaluateProfileCompatibility,
+  type SurfaceProfile
+} from './core/surfaceProfile';
+import {
+  deleteSurfaceProfile,
   loadRecordings,
   loadSettings,
+  loadSurfaceProfiles,
   saveRecordings,
   saveSettings,
+  upsertSurfaceProfile,
   type AppSettings,
   type PerformanceRecording,
   type RecordedNoteEvent
@@ -40,6 +50,7 @@ import {
   type VideoViewportRect
 } from './ui/overlayRenderer';
 import { HandLandmarkerService } from './vision/handLandmarker';
+import { SurfaceTracker } from './vision/surfaceTracker';
 
 const STATE_SHORT: Record<FingerContactStatus['state'], string> = {
   IDLE: 'IDL',
@@ -69,6 +80,10 @@ class TouchToneApp {
   private readonly canvas = document.getElementById('overlay-canvas') as HTMLCanvasElement;
   private readonly welcomeOverlay = document.getElementById('welcome-overlay') as HTMLElement;
   private readonly welcomeStatus = document.getElementById('welcome-status') as HTMLElement;
+  private readonly welcomeSurfacesSection = document.getElementById('welcome-surfaces-section') as HTMLElement;
+  private readonly welcomeSurfacesList = document.getElementById('welcome-surfaces-list') as HTMLElement;
+  private readonly btnResumeLast = document.getElementById('btn-resume-last') as HTMLButtonElement;
+  private readonly rotateBanner = document.getElementById('rotate-banner') as HTMLElement;
   private readonly topHud = document.getElementById('top-hud') as HTMLElement;
   private readonly bottomHud = document.getElementById('bottom-hud') as HTMLElement;
   private readonly statusDot = document.getElementById('status-dot') as HTMLElement;
@@ -76,13 +91,18 @@ class TouchToneApp {
   private readonly activeNotePill = document.getElementById('active-note-pill') as HTMLElement;
   private readonly calibrationBanner = document.getElementById('calibration-banner') as HTMLElement;
   private readonly calMessage = document.getElementById('cal-message') as HTMLElement;
+  private readonly surfaceNameInput = document.getElementById('input-surface-name') as HTMLInputElement;
+  private readonly recoveryBanner = document.getElementById('recovery-banner') as HTMLElement;
+  private readonly recoveryMessage = document.getElementById('recovery-message') as HTMLElement;
   private readonly telemetryStrip = document.getElementById('telemetry-strip') as HTMLElement;
   private readonly metricFps = document.getElementById('metric-fps') as HTMLElement;
   private readonly metricInf = document.getElementById('metric-inf') as HTMLElement;
   private readonly metricLat = document.getElementById('metric-lat') as HTMLElement;
   private readonly metricVoices = document.getElementById('metric-voices') as HTMLElement;
+  private readonly metricTrack = document.getElementById('metric-track') as HTMLElement;
   private readonly fingerStatesEl = document.getElementById('finger-states') as HTMLElement;
   private readonly settingsDrawer = document.getElementById('settings-drawer') as HTMLElement;
+  private readonly drawerSurfacesList = document.getElementById('drawer-surfaces-list') as HTMLElement;
   private readonly recordingsList = document.getElementById('recordings-list') as HTMLElement;
   private readonly toastEl = document.getElementById('toast') as HTMLElement;
 
@@ -92,18 +112,25 @@ class TouchToneApp {
   private readonly tracker = new FingertipTracker();
   private readonly contactEngine = new ContactDetectionEngine();
   private readonly mapper = new PianoMapper();
+  private readonly surfaceTracker: SurfaceTracker;
 
   private settings: AppSettings;
-  private transformer: SurfaceTransformer;
+  private profiles: SurfaceProfile[];
   private recordings: PerformanceRecording[];
+  private activeSurfaceId: string | null = null;
 
   private stream: MediaStream | null = null;
   private facingMode: 'environment' | 'user' = 'environment';
   private hasCamera = false;
+  private inStudio = false;
   private isCalibrating = false;
+  private isPaused = false;
   private showTelemetry = false;
   private draggingCornerIndex: number | null = null;
   private lastViewportRect: VideoViewportRect = { x: 0, y: 0, width: 1, height: 1 };
+  private lastCanvasWidth = 0;
+  private lastCanvasHeight = 0;
+  private wasNoteTriggerAllowed = true;
 
   private latestHands: DetectedHand[] = [];
   private latestStatuses: FingerContactStatus[] = [];
@@ -124,13 +151,16 @@ class TouchToneApp {
   constructor() {
     this.renderer = new OverlayRenderer(this.canvas);
     this.settings = loadSettings();
+    this.profiles = loadSurfaceProfiles();
     this.recordings = loadRecordings();
-    this.transformer = new SurfaceTransformer(this.settings.calibration);
+    this.surfaceTracker = new SurfaceTracker(this.settings.calibration);
 
     this.applySettingsToEngines();
     this.syncSettingsUI();
+    this.renderSurfacesUI();
     this.renderRecordingsList();
     this.bindEvents();
+    this.updateOrientationHint();
     this.registerServiceWorker();
     this.startLoop();
   }
@@ -146,7 +176,7 @@ class TouchToneApp {
   }
 
   private applySettingsToEngines(): void {
-    this.transformer = new SurfaceTransformer(this.settings.calibration);
+    this.surfaceTracker.setBaseCalibration(this.settings.calibration, false);
     this.contactEngine.updateConfig(
       createContactConfigFromPreset(this.settings.sensitivityPreset)
     );
@@ -177,6 +207,14 @@ class TouchToneApp {
       this.settings.showSkeleton;
     (document.getElementById('toggle-mirror') as HTMLInputElement).checked =
       this.settings.mirrorCamera;
+    (document.getElementById('toggle-lock') as HTMLInputElement).checked =
+      this.settings.keyboardLocked;
+    (document.getElementById('toggle-fullscreen') as HTMLInputElement).checked =
+      this.settings.fullscreenPreferred;
+
+    document.getElementById('btn-lock')?.setAttribute('aria-pressed', String(this.settings.keyboardLocked));
+    const lockBtnLabel = document.querySelector('#btn-lock .btn-label');
+    if (lockBtnLabel) lockBtnLabel.textContent = this.settings.keyboardLocked ? 'Locked' : 'Lock';
 
     const vol = document.getElementById('input-volume') as HTMLInputElement;
     vol.value = String(this.settings.volume);
@@ -214,35 +252,193 @@ class TouchToneApp {
     });
   }
 
+  private renderSurfacesUI(): void {
+    // Welcome quick resume chips
+    if (this.profiles.length > 0) {
+      this.welcomeSurfacesSection.classList.remove('hidden');
+      this.welcomeSurfacesList.innerHTML = '';
+      for (const p of this.profiles.slice(0, 6)) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'surface-chip-btn';
+        chip.textContent = `${p.name} · ${p.octaveCount} oct`;
+        chip.addEventListener('click', () => {
+          void this.resumeSavedSurface(p, true);
+        });
+        this.welcomeSurfacesList.appendChild(chip);
+      }
+
+      const last =
+        this.profiles.find((p) => p.id === this.settings.lastSurfaceId) ?? this.profiles[0];
+      if (last) {
+        this.btnResumeLast.classList.remove('hidden');
+        this.btnResumeLast.textContent = `Resume "${last.name}"`;
+      } else {
+        this.btnResumeLast.classList.add('hidden');
+      }
+    } else {
+      this.welcomeSurfacesSection.classList.add('hidden');
+      this.btnResumeLast.classList.add('hidden');
+    }
+
+    // Drawer Smart Surface Memory list
+    if (this.profiles.length === 0) {
+      this.drawerSurfacesList.innerHTML =
+        '<p class="empty-msg">No saved surfaces yet. Open Calibrate and tap Save.</p>';
+      return;
+    }
+
+    this.drawerSurfacesList.innerHTML = '';
+    for (const p of this.profiles) {
+      const item = document.createElement('div');
+      item.className = 'recording-item';
+      const tracked = p.referenceSignature && p.referenceSignature.features.length >= 4;
+      const meta = document.createElement('div');
+      meta.className = 'recording-meta';
+      const title = document.createElement('strong');
+      title.textContent = `${p.name}${p.id === this.activeSurfaceId ? ' (Active)' : ''}`;
+      const sub = document.createElement('span');
+      sub.textContent = `${p.octaveCount} oct · ${tracked ? 'Tracked' : 'Static'} · Q:${Math.round(
+        p.qualityScore * 100
+      )}%`;
+      meta.append(title, sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'item-actions';
+
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'btn btn-small btn-primary';
+      loadBtn.textContent = 'Load';
+      loadBtn.addEventListener('click', () => {
+        this.loadProfileIntoSession(p);
+        this.settingsDrawer.classList.add('hidden');
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-small btn-danger';
+      delBtn.textContent = 'Del';
+      delBtn.addEventListener('click', () => {
+        this.profiles = deleteSurfaceProfile(p.id);
+        if (this.activeSurfaceId === p.id) this.activeSurfaceId = null;
+        if (this.settings.lastSurfaceId === p.id) {
+          this.settings.lastSurfaceId = this.profiles[0]?.id ?? null;
+          this.persistSettings();
+        }
+        this.renderSurfacesUI();
+        this.showToast(`Removed "${p.name}".`);
+      });
+
+      actions.append(loadBtn, delBtn);
+      item.append(meta, actions);
+      this.drawerSurfacesList.appendChild(item);
+    }
+  }
+
   private persistSettings(): void {
     saveSettings(this.settings);
   }
 
   private bindEvents(): void {
+    this.btnResumeLast.addEventListener('click', () => {
+      const target =
+        this.profiles.find((p) => p.id === this.settings.lastSurfaceId) ?? this.profiles[0];
+      if (target) void this.resumeSavedSurface(target, true);
+    });
+
     document.getElementById('btn-start-camera')?.addEventListener('click', () => {
       void this.startCameraExperience();
     });
 
     document.getElementById('btn-touch-only')?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.hasCamera = false;
-      this.enterStudioUI('Touch Mode');
-      this.setStatus('live', 'Touch Mode');
-      this.showToast('Tap or slide directly on the keys to play.');
+      this.enterTouchOnlyMode();
+    });
+
+    document.getElementById('btn-exit')?.addEventListener('click', () => {
+      this.exitToHome();
+    });
+
+    const btnPause = document.getElementById('btn-pause')!;
+    btnPause.addEventListener('click', () => {
+      this.isPaused = !this.isPaused;
+      btnPause.setAttribute('aria-pressed', String(this.isPaused));
+      const label = btnPause.querySelector('.btn-label');
+      if (label) label.textContent = this.isPaused ? 'Resume' : 'Pause';
+      if (this.isPaused) {
+        this.dispatchNoteEvents(this.mapper.releaseAll(performance.now()));
+        this.audio.allNotesOff();
+        this.setStatus('loading', 'Paused');
+      } else {
+        this.setStatus('live', 'Ready');
+      }
+    });
+
+    const btnLock = document.getElementById('btn-lock')!;
+    btnLock.addEventListener('click', () => {
+      this.setKeyboardLocked(!this.settings.keyboardLocked);
+    });
+
+    const btnFullscreen = document.getElementById('btn-fullscreen')!;
+    btnFullscreen.addEventListener('click', () => {
+      void this.toggleFullscreen();
     });
 
     const btnCal = document.getElementById('btn-mode-calibrate')!;
     btnCal.addEventListener('click', () => this.toggleCalibration());
+
     document.getElementById('btn-cal-done')?.addEventListener('click', () => {
       if (this.isCalibrating) this.toggleCalibration();
     });
+
+    document.getElementById('btn-cal-full')?.addEventListener('click', () => {
+      if (this.settings.keyboardLocked) {
+        this.showToast('Unlock keyboard position first.');
+        return;
+      }
+      this.applyAdaptiveFullSurface();
+      this.updateCalibrationBanner();
+      this.persistSettings();
+      this.showToast('Expanded piano to fill the usable screen.');
+    });
+
     document.getElementById('btn-cal-reset')?.addEventListener('click', () => {
-      this.settings.calibration = { ...DEFAULT_CALIBRATION };
-      this.transformer = new SurfaceTransformer(this.settings.calibration);
+      if (this.settings.keyboardLocked) {
+        this.showToast('Unlock keyboard position first.');
+        return;
+      }
+      this.settings.calibration = cloneCalibration(
+        this.hasCamera ? DEFAULT_CALIBRATION : FULL_SURFACE_CALIBRATION
+      );
+      this.surfaceTracker.setBaseCalibration(this.settings.calibration, true);
       this.syncSettingsUI();
       this.updateCalibrationBanner();
       this.persistSettings();
-      this.showToast('Corners reset to default trapezoid.');
+      this.showToast('Corners reset to default full-surface layout.');
+    });
+
+    document.getElementById('btn-cal-save')?.addEventListener('click', () => {
+      this.saveCurrentSurfaceProfile();
+    });
+
+    document.getElementById('btn-recovery-reacquire')?.addEventListener('click', () => {
+      if (this.hasCamera) {
+        const sig = this.surfaceTracker.captureReference(
+          this.video,
+          this.settings.mirrorCamera,
+          this.settings.calibration
+        );
+        if (sig) {
+          this.recoveryBanner.classList.add('hidden');
+          this.showToast('Surface re-locked at current camera position.');
+        }
+      }
+    });
+
+    document.getElementById('btn-recovery-recal')?.addEventListener('click', () => {
+      this.recoveryBanner.classList.add('hidden');
+      this.setKeyboardLocked(false);
+      if (!this.isCalibrating) this.toggleCalibration();
     });
 
     document.getElementById('btn-flip-camera')?.addEventListener('click', () => {
@@ -254,6 +450,7 @@ class TouchToneApp {
     });
 
     document.getElementById('btn-settings')?.addEventListener('click', () => {
+      this.renderSurfacesUI();
       this.settingsDrawer.classList.remove('hidden');
     });
     document.getElementById('btn-close-settings')?.addEventListener('click', () => {
@@ -317,6 +514,9 @@ class TouchToneApp {
 
     document.getElementById('select-octave-count')?.addEventListener('change', (e) => {
       this.settings.octaveCount = Number((e.target as HTMLSelectElement).value);
+      if (!this.hasCamera && this.inStudio) {
+        this.applyAdaptiveFullSurface();
+      }
       this.applySettingsToEngines();
       this.persistSettings();
     });
@@ -334,6 +534,15 @@ class TouchToneApp {
     document.getElementById('toggle-mirror')?.addEventListener('change', (e) => {
       this.settings.mirrorCamera = (e.target as HTMLInputElement).checked;
       this.video.classList.toggle('mirrored', this.settings.mirrorCamera);
+      this.persistSettings();
+    });
+
+    document.getElementById('toggle-lock')?.addEventListener('change', (e) => {
+      this.setKeyboardLocked((e.target as HTMLInputElement).checked);
+    });
+
+    document.getElementById('toggle-fullscreen')?.addEventListener('change', (e) => {
+      this.settings.fullscreenPreferred = (e.target as HTMLInputElement).checked;
       this.persistSettings();
     });
 
@@ -355,9 +564,10 @@ class TouchToneApp {
 
     const bindCalSlider = (id: string, key: 'scaleX' | 'scaleY' | 'offsetX' | 'offsetY') => {
       document.getElementById(id)?.addEventListener('input', (e) => {
+        if (this.settings.keyboardLocked) return;
         const val = Number((e.target as HTMLInputElement).value);
         this.settings.calibration[key] = val;
-        this.transformer = new SurfaceTransformer(this.settings.calibration);
+        this.surfaceTracker.setBaseCalibration(this.settings.calibration, false);
         this.persistSettings();
       });
     };
@@ -378,6 +588,27 @@ class TouchToneApp {
     this.canvas.addEventListener('pointerup', (e) => this.handlePointerUp(e));
     this.canvas.addEventListener('pointercancel', (e) => this.handlePointerUp(e));
 
+    // Resize & orientation handling
+    window.addEventListener('resize', () => {
+      this.updateOrientationHint();
+      if (!this.hasCamera && this.inStudio) {
+        this.applyAdaptiveFullSurface();
+      }
+    });
+    window.addEventListener('orientationchange', () => {
+      window.setTimeout(() => {
+        this.updateOrientationHint();
+        if (!this.hasCamera && this.inStudio) {
+          this.applyAdaptiveFullSurface();
+        }
+      }, 120);
+    });
+
+    document.addEventListener('fullscreenchange', () => {
+      const isFs = Boolean(document.fullscreenElement);
+      document.getElementById('btn-fullscreen')?.setAttribute('aria-pressed', String(isFs));
+    });
+
     // Stop stuck notes when tab backgrounds
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
@@ -387,25 +618,230 @@ class TouchToneApp {
     });
   }
 
-  private async startCameraExperience(): Promise<void> {
+  private setKeyboardLocked(locked: boolean): void {
+    this.settings.keyboardLocked = locked;
+    this.persistSettings();
+    this.syncSettingsUI();
+    this.showToast(locked ? 'Keyboard position locked.' : 'Keyboard unlocked for adjustment.');
+  }
+
+  private updateOrientationHint(): void {
+    const isPortrait = window.innerHeight > window.innerWidth;
+    this.rotateBanner.classList.toggle('hidden', !(this.inStudio && isPortrait));
+  }
+
+  private async tryEnterFullscreenLandscape(): Promise<void> {
+    if (!this.settings.fullscreenPreferred) return;
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // iOS Safari / restricted contexts ignore silently
+    }
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (mode: string) => Promise<void>;
+      };
+      if (orientation?.lock) {
+        await orientation.lock('landscape');
+      }
+    } catch {
+      // Not supported on desktop or iOS Safari
+    }
+  }
+
+  private async toggleFullscreen(): Promise<void> {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+        await this.tryEnterFullscreenLandscape();
+      }
+    } catch {
+      this.showToast('Use Add to Home Screen for fullscreen on Safari.');
+    }
+  }
+
+  private applyAdaptiveFullSurface(): void {
+    const w = this.canvas.clientWidth || window.innerWidth;
+    const h = this.canvas.clientHeight || window.innerHeight;
+    this.settings.calibration = computeFullSurfaceCalibration(
+      w,
+      h,
+      this.settings.octaveCount,
+      46,
+      46,
+      6
+    );
+    this.surfaceTracker.setBaseCalibration(this.settings.calibration, true);
+    this.syncSettingsUI();
+  }
+
+  private enterTouchOnlyMode(): void {
+    this.audio.unlock();
+    this.hasCamera = false;
+    this.isPaused = false;
+    this.stopCameraStream();
+    this.enterStudioUI('Full-Screen Piano');
+    this.applyAdaptiveFullSurface();
+    this.setStatus('live', 'Touch Piano');
+    this.recoveryBanner.classList.add('hidden');
+    if (this.settings.fullscreenPreferred) {
+      void this.tryEnterFullscreenLandscape();
+    }
+    this.showToast('Tap or slide directly across the full-screen keys.');
+  }
+
+  private exitToHome(): void {
+    this.dispatchNoteEvents(this.mapper.releaseAll(performance.now()));
+    this.audio.allNotesOff();
+    this.stopCameraStream();
+    this.hasCamera = false;
+    this.inStudio = false;
+    this.isCalibrating = false;
+    this.isPaused = false;
+    this.welcomeOverlay.classList.remove('hidden');
+    this.topHud.classList.add('hidden');
+    this.bottomHud.classList.add('hidden');
+    this.calibrationBanner.classList.add('hidden');
+    this.recoveryBanner.classList.add('hidden');
+    this.telemetryStrip.classList.add('hidden');
+    this.settingsDrawer.classList.add('hidden');
+    this.rotateBanner.classList.add('hidden');
+    this.renderSurfacesUI();
+  }
+
+  private async resumeSavedSurface(profile: SurfaceProfile, withCamera: boolean): Promise<void> {
+    this.loadProfileIntoSession(profile);
+    if (withCamera) {
+      await this.startCameraExperience(profile);
+    }
+  }
+
+  private loadProfileIntoSession(profile: SurfaceProfile): void {
+    const aspect =
+      this.hasCamera && this.video.videoHeight > 0
+        ? this.video.videoWidth / this.video.videoHeight
+        : window.innerWidth / Math.max(1, window.innerHeight);
+
+    const compat = evaluateProfileCompatibility(profile, aspect);
+    this.activeSurfaceId = profile.id;
+    this.settings.lastSurfaceId = profile.id;
+    this.settings.calibration = cloneCalibration(profile.calibration);
+    this.settings.startOctave = profile.startOctave;
+    this.settings.octaveCount = profile.octaveCount;
+    this.settings.sensitivityPreset = profile.sensitivityPreset;
+    this.settings.sensitivity = profile.sensitivity;
+    this.settings.keyboardLocked = profile.isLocked;
+
+    this.surfaceTracker.setBaseCalibration(profile.calibration, false);
+    this.surfaceTracker.loadReference(profile.referenceSignature);
+
+    profile.lastUsedAt = new Date().toISOString();
+    this.profiles = upsertSurfaceProfile(profile);
+
+    this.applySettingsToEngines();
+    this.syncSettingsUI();
+    this.persistSettings();
+    this.renderSurfacesUI();
+
+    if (!compat.compatible) {
+      this.recoveryMessage.textContent = compat.reason;
+      this.recoveryBanner.classList.remove('hidden');
+      this.showToast(compat.reason);
+    } else {
+      this.recoveryBanner.classList.add('hidden');
+      this.showToast(`Loaded "${profile.name}".`);
+    }
+  }
+
+  private saveCurrentSurfaceProfile(): void {
+    const quality = this.surfaceTracker.getEffectiveTransformer().quality;
+    if (!quality.isValid) {
+      this.showToast(quality.message);
+      return;
+    }
+
+    const name =
+      this.surfaceNameInput.value.trim() ||
+      this.profiles.find((p) => p.id === this.activeSurfaceId)?.name ||
+      `Table ${this.profiles.length + 1}`;
+
+    const refSig = this.hasCamera
+      ? this.surfaceTracker.captureReference(
+          this.video,
+          this.settings.mirrorCamera,
+          this.settings.calibration
+        ) ?? undefined
+      : undefined;
+
+    const aspect =
+      this.hasCamera && this.video.videoHeight > 0
+        ? this.video.videoWidth / this.video.videoHeight
+        : window.innerWidth / Math.max(1, window.innerHeight);
+
+    const existing = this.profiles.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    const profile = createSurfaceProfile({
+      id: existing?.id,
+      name,
+      calibration: this.settings.calibration,
+      startOctave: this.settings.startOctave,
+      octaveCount: this.settings.octaveCount,
+      sensitivityPreset: this.settings.sensitivityPreset,
+      sensitivity: this.settings.sensitivity,
+      aspectRatio: aspect,
+      isLocked: true,
+      referenceSignature: refSig
+    });
+
+    this.profiles = upsertSurfaceProfile(profile);
+    this.activeSurfaceId = profile.id;
+    this.settings.lastSurfaceId = profile.id;
+    this.settings.keyboardLocked = true;
+    this.persistSettings();
+    this.syncSettingsUI();
+    this.renderSurfacesUI();
+
+    const refNote =
+      refSig && refSig.features.length >= 4
+        ? ` (${refSig.features.length} tracking features)`
+        : '';
+    this.showToast(`Saved "${profile.name}" locally${refNote}.`);
+  }
+
+  private async startCameraExperience(resumeProfile?: SurfaceProfile): Promise<void> {
     this.audio.unlock();
     this.welcomeStatus.textContent = 'Requesting camera permission…';
 
     try {
       await this.startCameraStream(this.facingMode);
       this.hasCamera = true;
+      this.isPaused = false;
       this.enterStudioUI('Loading AI…');
       this.setStatus('loading', 'Loading AI…');
+      if (this.settings.fullscreenPreferred) {
+        void this.tryEnterFullscreenLandscape();
+      }
+
+      if (resumeProfile) {
+        this.loadProfileIntoSession(resumeProfile);
+      }
 
       await this.landmarker.init((msg) => {
         this.setStatus('loading', msg.replace('…', ''));
       });
 
-      this.setStatus('live', `Tracking (${this.landmarker.getDelegate()})`);
-      this.showToast('Camera & HandLandmarker ready! Tap Calibrate to align corners.');
+      this.setStatus('live', `Ready · ${this.settings.octaveCount} oct`);
+      this.showToast(
+        resumeProfile
+          ? `Resumed "${resumeProfile.name}". Point camera at your table.`
+          : 'Camera ready! Tap Calibrate to fit & save your table.'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to start camera.';
-      this.welcomeStatus.textContent = `${msg} You can still use Touch-Only Mode.`;
+      this.welcomeStatus.textContent = `${msg} You can still use Full-Screen Touch Piano.`;
       this.setStatus('error', 'Camera Error');
     }
   }
@@ -413,7 +849,7 @@ class TouchToneApp {
   private async startCameraStream(facing: 'environment' | 'user'): Promise<void> {
     this.stopCameraStream();
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('Camera requires HTTPS or localhost on iPhone Safari.');
+      throw new Error('Camera requires HTTPS or localhost.');
     }
 
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -432,7 +868,6 @@ class TouchToneApp {
     this.video.playsInline = true;
     await this.video.play();
 
-    // Auto-mirror front camera for natural feel
     this.settings.mirrorCamera = facing === 'user';
     this.video.classList.toggle('mirrored', this.settings.mirrorCamera);
     (document.getElementById('toggle-mirror') as HTMLInputElement).checked =
@@ -457,7 +892,8 @@ class TouchToneApp {
       await this.startCameraStream(this.facingMode);
       this.tracker.reset();
       this.contactEngine.reset();
-      this.setStatus('live', `Tracking (${this.landmarker.getDelegate()})`);
+      this.surfaceTracker.resetOffset();
+      this.setStatus('live', `Ready · ${this.settings.octaveCount} oct`);
     } catch {
       this.setStatus('error', 'Flip Failed');
       this.showToast('Could not switch camera.');
@@ -465,10 +901,12 @@ class TouchToneApp {
   }
 
   private enterStudioUI(initialLabel: string): void {
+    this.inStudio = true;
     this.welcomeOverlay.classList.add('hidden');
     this.topHud.classList.remove('hidden');
     this.bottomHud.classList.remove('hidden');
     this.statusLabel.textContent = initialLabel;
+    this.updateOrientationHint();
   }
 
   private setStatus(state: 'live' | 'loading' | 'error', text: string): void {
@@ -482,17 +920,35 @@ class TouchToneApp {
     btn.setAttribute('aria-pressed', String(this.isCalibrating));
     this.calibrationBanner.classList.toggle('hidden', !this.isCalibrating);
     this.updateCalibrationBanner();
+
     if (this.isCalibrating) {
       this.dispatchNoteEvents(this.mapper.releaseAll(performance.now()));
+      const currentName = this.profiles.find((p) => p.id === this.activeSurfaceId)?.name ?? '';
+      if (currentName && !this.surfaceNameInput.value) {
+        this.surfaceNameInput.value = currentName;
+      }
+      if (this.settings.keyboardLocked) {
+        this.showToast('Tap Lock to unlock corner dragging.');
+      }
     } else {
+      this.surfaceTracker.setBaseCalibration(this.settings.calibration, false);
+      if (this.hasCamera && this.activeSurfaceId) {
+        this.surfaceTracker.captureReference(
+          this.video,
+          this.settings.mirrorCamera,
+          this.settings.calibration
+        );
+      }
       this.persistSettings();
-      this.showToast(this.transformer.quality.message);
+      this.showToast(this.surfaceTracker.getEffectiveTransformer().quality.message);
     }
   }
 
   private updateCalibrationBanner(): void {
-    const q = this.transformer.quality;
-    this.calMessage.textContent = q.message;
+    const q = this.surfaceTracker.getEffectiveTransformer().quality;
+    this.calMessage.textContent = this.settings.keyboardLocked
+      ? `${q.message} (Locked — unlock to drag)`
+      : q.message;
     this.calMessage.style.color = q.isValid ? '#cbd5e1' : '#fca5a5';
   }
 
@@ -506,11 +962,15 @@ class TouchToneApp {
     const pt = this.pointerToCanvas(e);
 
     if (this.isCalibrating) {
+      if (this.settings.keyboardLocked) {
+        this.showToast('Keyboard position is locked.');
+        return;
+      }
       const corners = getCorners(this.settings.calibration).map((c) =>
         normToCanvas(c, this.lastViewportRect)
       );
       let bestIdx = -1;
-      let bestDist = 42;
+      let bestDist = 48;
       corners.forEach((c, idx) => {
         const d = Math.hypot(c.x - pt.x, c.y - pt.y);
         if (d < bestDist) {
@@ -524,9 +984,11 @@ class TouchToneApp {
       return;
     }
 
-    // Direct touch / mouse piano play
+    if (this.isPaused) return;
+
+    // Direct touch / mouse piano play through the single authoritative SurfaceTransformer
     const norm = canvasToNorm(pt.x, pt.y, this.lastViewportRect);
-    const kbPos = this.transformer.cameraToKeyboard(norm);
+    const kbPos = this.surfaceTracker.getEffectiveTransformer().cameraToKeyboard(norm);
     if (!kbPos) return;
     const velocity = clamp(0.45 + (e.pressure > 0 ? e.pressure * 0.5 : 0.35), 0.25, 1.0);
     const events = this.mapper.onPressed(
@@ -542,11 +1004,11 @@ class TouchToneApp {
   private handlePointerMove(e: PointerEvent): void {
     const pt = this.pointerToCanvas(e);
 
-    if (this.isCalibrating && this.draggingCornerIndex !== null) {
+    if (this.isCalibrating && this.draggingCornerIndex !== null && !this.settings.keyboardLocked) {
       const norm = canvasToNorm(pt.x, pt.y, this.lastViewportRect);
       const clamped: Point2D = {
-        x: clamp(norm.x, 0.01, 0.99),
-        y: clamp(norm.y, 0.05, 0.98)
+        x: clamp(norm.x, 0.005, 0.995),
+        y: clamp(norm.y, 0.04, 0.99)
       };
       const cal = this.settings.calibration;
       if (this.draggingCornerIndex === 0) cal.topLeft = clamped;
@@ -554,14 +1016,14 @@ class TouchToneApp {
       else if (this.draggingCornerIndex === 2) cal.bottomRight = clamped;
       else if (this.draggingCornerIndex === 3) cal.bottomLeft = clamped;
 
-      this.transformer = new SurfaceTransformer(cal);
+      this.surfaceTracker.setBaseCalibration(cal, false);
       this.updateCalibrationBanner();
       return;
     }
 
-    if (!this.isCalibrating && (e.buttons > 0 || e.pointerType === 'touch')) {
+    if (!this.isCalibrating && !this.isPaused && (e.buttons > 0 || e.pointerType === 'touch')) {
       const norm = canvasToNorm(pt.x, pt.y, this.lastViewportRect);
-      const kbPos = this.transformer.cameraToKeyboard(norm);
+      const kbPos = this.surfaceTracker.getEffectiveTransformer().cameraToKeyboard(norm);
       if (!kbPos) return;
       const events = this.mapper.onSlide(
         `ptr_${e.pointerId}`,
@@ -644,7 +1106,9 @@ class TouchToneApp {
         this.recordings.unshift(rec);
         saveRecordings(this.recordings);
         this.renderRecordingsList();
-        this.showToast(`Saved "${rec.name}" (${rec.events.filter((e) => e.type === 'noteOn').length} notes).`);
+        this.showToast(
+          `Saved "${rec.name}" (${rec.events.filter((e) => e.type === 'noteOn').length} notes).`
+        );
       } else {
         this.showToast('No notes recorded.');
       }
@@ -696,12 +1160,51 @@ class TouchToneApp {
   private startLoop(): void {
     const tick = (nowMs: number) => {
       const { width, height } = this.renderer.resize();
+      if (!this.hasCamera && this.inStudio && (width !== this.lastCanvasWidth || height !== this.lastCanvasHeight)) {
+        this.lastCanvasWidth = width;
+        this.lastCanvasHeight = height;
+        this.applyAdaptiveFullSurface();
+      } else {
+        this.lastCanvasWidth = width;
+        this.lastCanvasHeight = height;
+      }
+
       this.lastViewportRect = this.hasCamera
         ? computeCoverRect(width, height, this.video.videoWidth, this.video.videoHeight)
         : { x: 0, y: 0, width, height };
 
-      // Run MediaPipe + FingertipTracker + 6-State Contact Detection + PianoMapper
-      if (this.hasCamera && this.landmarker.isReady() && !this.isCalibrating) {
+      // 1. Planar surface tracking (camera movement compensation)
+      if (this.hasCamera && !this.isCalibrating && !this.isPaused) {
+        const trackStatus = this.surfaceTracker.update(this.video, this.settings.mirrorCamera, nowMs);
+
+        if (!trackStatus.canTriggerNotes) {
+          if (this.wasNoteTriggerAllowed) {
+            this.dispatchNoteEvents(this.mapper.releaseAll(nowMs));
+            this.audio.allNotesOff();
+            this.wasNoteTriggerAllowed = false;
+          }
+          this.recoveryMessage.textContent = trackStatus.message;
+          this.recoveryBanner.classList.remove('hidden');
+          this.setStatus(trackStatus.state === 'LOST' ? 'error' : 'loading', trackStatus.message);
+        } else {
+          if (!this.wasNoteTriggerAllowed) {
+            this.wasNoteTriggerAllowed = true;
+            this.recoveryBanner.classList.add('hidden');
+          }
+        }
+      }
+
+      const activeTransformer = this.surfaceTracker.getEffectiveTransformer();
+      const trackStatus = this.surfaceTracker.getStatus();
+
+      // 2. Run MediaPipe + FingertipTracker + 6-State Contact Detection + PianoMapper
+      if (
+        this.hasCamera &&
+        this.landmarker.isReady() &&
+        !this.isCalibrating &&
+        !this.isPaused &&
+        trackStatus.canTriggerNotes
+      ) {
         const frame = this.landmarker.detectFrame(this.video, nowMs, this.settings.mirrorCamera);
         if (frame) {
           this.lastInferenceMs = frame.inferenceTimeMs;
@@ -711,7 +1214,7 @@ class TouchToneApp {
           const tips = this.tracker.update(frame);
           const { events, statuses } = this.contactEngine.processFrame(
             tips,
-            this.transformer,
+            activeTransformer,
             nowMs
           );
           this.latestStatuses = statuses;
@@ -739,24 +1242,28 @@ class TouchToneApp {
           this.lastPipelineMs = performance.now() - tPipe;
 
           // Discreet Stand-and-Play framing guidance
-          const handPoints = frame.hands.flatMap((h) => [
-            h.imageLandmarks[0],
-            h.imageLandmarks[8],
-            h.imageLandmarks[12],
-            h.imageLandmarks[16],
-            h.imageLandmarks[20]
-          ]).filter((p): p is NonNullable<typeof p> => Boolean(p));
+          const handPoints = frame.hands
+            .flatMap((h) => [
+              h.imageLandmarks[0],
+              h.imageLandmarks[8],
+              h.imageLandmarks[12],
+              h.imageLandmarks[16],
+              h.imageLandmarks[20]
+            ])
+            .filter((p): p is NonNullable<typeof p> => Boolean(p));
           const avgConf =
             frame.hands.length > 0
               ? frame.hands.reduce((acc, h) => acc + h.confidence, 0) / frame.hands.length
               : 0;
           const guidance = evaluateFramingGuidance(
-            this.transformer.quality,
+            activeTransformer.quality,
             handPoints,
             frame.hands.length,
             avgConf
           );
-          if (guidance.isOptimal) {
+          if (trackStatus.state === 'COMPENSATED') {
+            this.setStatus('live', 'Shifted · Compensated');
+          } else if (guidance.isOptimal) {
             this.setStatus('live', `Ready · ${this.settings.octaveCount} oct`);
           } else if (guidance.status === 'CALIBRATION_INVALID') {
             this.setStatus('error', guidance.message);
@@ -766,15 +1273,18 @@ class TouchToneApp {
         }
       }
 
-      // Render overlay canvas
+      // 3. Render overlay canvas using the exact same authoritative transformer
       this.renderer.render(
         {
-          transformer: this.transformer,
+          transformer: activeTransformer,
           keyboard: this.mapper.getKeyboard(),
           activeNotes: this.mapper.getActiveMidiNotes(),
           hands: this.latestHands,
           fingerStatuses: this.latestStatuses,
           isCalibrating: this.isCalibrating,
+          isLocked: this.settings.keyboardLocked,
+          trackingState: trackStatus.state,
+          trackingConfidence: trackStatus.confidence,
           draggingCornerIndex: this.draggingCornerIndex,
           showLabels: this.settings.showLabels,
           showSkeleton: this.settings.showSkeleton,
@@ -783,7 +1293,7 @@ class TouchToneApp {
         this.lastViewportRect
       );
 
-      // Update FPS & telemetry
+      // 4. Update FPS & telemetry
       this.fpsFrames++;
       if (nowMs - this.fpsLastTime >= 400) {
         this.currentFps = (this.fpsFrames * 1000) / (nowMs - this.fpsLastTime);
@@ -798,10 +1308,12 @@ class TouchToneApp {
   }
 
   private renderTelemetry(): void {
+    const t = this.surfaceTracker.getStatus();
     this.metricFps.textContent = String(Math.round(this.currentFps));
     this.metricInf.textContent = this.lastInferenceMs.toFixed(1);
     this.metricLat.textContent = (this.lastInferenceMs + this.lastPipelineMs).toFixed(1);
     this.metricVoices.textContent = String(this.audio.getActiveVoiceCount());
+    this.metricTrack.textContent = `${t.state} ${Math.round(t.confidence * 100)}% (${t.inliers}/${t.totalFeatures})`;
 
     const leftPresence = this.tracker.getHandPresence('LEFT');
     const rightPresence = this.tracker.getHandPresence('RIGHT');

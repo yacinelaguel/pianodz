@@ -6,19 +6,19 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#0a0d12" />
+    <meta name="theme-color" content="#070a10" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="TouchTone" />
     <meta
       name="description"
-      content="Turn any table into a responsive piano using your camera, MediaPipe HandLandmarker, 4-corner perspective calibration, 6-state contact detection, and Web Audio synthesis."
+      content="Turn any flat table into a full-surface piano using your camera, Smart Surface Memory, planar camera-movement tracking, MediaPipe HandLandmarker, and Web Audio synthesis."
     />
     <link rel="manifest" href="./manifest.json" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" href="./icon.svg" />
-    <title>TouchTone — AR Table Piano</title>
+    <title>TouchTone — Full-Surface Table Piano</title>
   </head>
   <body>
     <div id="app">
@@ -28,7 +28,7 @@
       <!-- High-DPI Overlay Canvas (Perspective Piano, Hand Skeleton, Corners, Touch Hits) -->
       <canvas id="overlay-canvas"></canvas>
 
-      <!-- Welcome / Start Overlay -->
+      <!-- Welcome / Surface Picker Overlay -->
       <div id="welcome-overlay" class="overlay-screen">
         <div class="welcome-card">
           <div class="brand-mark" aria-hidden="true">
@@ -40,28 +40,49 @@
           </div>
           <h1>TouchTone</h1>
           <p class="subtitle">
-            Turn any flat table into a responsive two-octave piano with your camera.
+            Full-surface table piano with Smart Surface Memory &amp; offline camera tracking.
           </p>
+
+          <!-- Smart Surface Memory Quick Resume (populated dynamically) -->
+          <div id="welcome-surfaces-section" class="welcome-surfaces hidden">
+            <div class="section-head">
+              <span class="section-label">Saved Surfaces</span>
+              <span class="offline-badge">100% Offline</span>
+            </div>
+            <div id="welcome-surfaces-list" class="surface-chips-list"></div>
+          </div>
+
           <ul class="setup-tips">
-            <li>Prop your iPhone <strong>25–45 cm</strong> behind your hands at a <strong>35°–55°</strong> downward angle.</li>
-            <li>Use even indoor lighting with clear contrast between your hands and table.</li>
-            <li>Drag the 4 corners onto your playing zone, then tap crisp vertical strokes.</li>
+            <li>Rotate to <strong>landscape</strong> for the largest, easiest-to-play keys.</li>
+            <li>Prop your phone <strong>25–45 cm</strong> behind your hands looking down at the table.</li>
+            <li>Calibrate once and save — TouchTone tracks small camera shifts automatically.</li>
           </ul>
           <div class="welcome-actions">
+            <button id="btn-resume-last" class="btn btn-primary hidden">
+              Resume Last Surface
+            </button>
             <button id="btn-start-camera" class="btn btn-primary">
               Start Camera &amp; Audio
             </button>
             <button id="btn-touch-only" class="btn btn-secondary">
-              Play Touch-Only Mode
+              Full-Screen Touch Piano
             </button>
           </div>
           <p id="welcome-status" class="status-note" aria-live="polite"></p>
         </div>
       </div>
 
-      <!-- Top Floating HUD -->
+      <!-- Subtle Portrait Recommendation Banner (non-blocking) -->
+      <div id="rotate-banner" class="rotate-banner hidden" role="status">
+        <span>Rotate to landscape for full-width keys</span>
+      </div>
+
+      <!-- Slim Top Floating HUD -->
       <header id="top-hud" class="hud-bar top-hud hidden">
         <div class="hud-group">
+          <button id="btn-exit" class="icon-btn icon-btn-subtle" title="Back to Home">
+            <span class="btn-label">Home</span>
+          </button>
           <div class="app-pill">
             <span id="status-dot" class="status-dot"></span>
             <span id="status-label">Ready</span>
@@ -70,35 +91,64 @@
         </div>
 
         <div class="hud-group">
-          <button id="btn-mode-calibrate" class="icon-btn" title="4-Corner Calibration" aria-pressed="false">
+          <button id="btn-pause" class="icon-btn" title="Pause / Resume Playing" aria-pressed="false">
+            <span class="btn-label">Pause</span>
+          </button>
+          <button id="btn-lock" class="icon-btn" title="Lock Keyboard Position" aria-pressed="false">
+            <span class="btn-label">Lock</span>
+          </button>
+          <button id="btn-mode-calibrate" class="icon-btn" title="Calibrate &amp; Save Surface" aria-pressed="false">
             <span class="btn-label">Calibrate</span>
           </button>
           <button id="btn-record" class="icon-btn" title="Record Performance" aria-pressed="false">
             <span class="rec-dot"></span>
             <span class="btn-label">Rec</span>
           </button>
+          <button id="btn-fullscreen" class="icon-btn" title="Toggle Fullscreen" aria-pressed="false">
+            <span class="btn-label">Full</span>
+          </button>
           <button id="btn-flip-camera" class="icon-btn" title="Switch Camera">
             <span class="btn-label">Flip</span>
           </button>
-          <button id="btn-settings" class="icon-btn" title="Settings &amp; Telemetry" aria-expanded="false">
+          <button id="btn-settings" class="icon-btn" title="Settings &amp; Surfaces" aria-expanded="false">
             <span class="btn-label">Settings</span>
           </button>
         </div>
       </header>
 
-      <!-- Calibration Banner (visible only while calibrating) -->
+      <!-- Guided Calibration & Save Surface Banner (visible only while calibrating) -->
       <div id="calibration-banner" class="calibration-banner hidden">
         <div class="cal-info">
-          <strong id="cal-title">4-Corner Perspective Calibration</strong>
-          <span id="cal-message">Drag TL, TR, BR, BL handles onto your table playing area.</span>
+          <strong id="cal-title">Guided Surface Calibration</strong>
+          <span id="cal-message">Drag TL, TR, BR, BL onto your table corners, then save.</span>
+        </div>
+        <div class="cal-save-row">
+          <input
+            id="input-surface-name"
+            type="text"
+            maxlength="32"
+            placeholder="Surface name (e.g. My Desk)"
+            aria-label="Surface name"
+          />
+          <button id="btn-cal-save" class="btn btn-small btn-primary">Save</button>
         </div>
         <div class="cal-actions">
+          <button id="btn-cal-full" class="btn btn-small btn-secondary">Fill Screen</button>
           <button id="btn-cal-reset" class="btn btn-small btn-secondary">Reset</button>
           <button id="btn-cal-done" class="btn btn-small btn-primary">Done</button>
         </div>
       </div>
 
-      <!-- Bottom Quick Controls Bar -->
+      <!-- Tracking Recovery Banner (shown when tracking is degraded/lost) -->
+      <div id="recovery-banner" class="recovery-banner hidden" role="alert">
+        <span id="recovery-message">Surface tracking lost — reposition phone or recalibrate.</span>
+        <div class="cal-actions">
+          <button id="btn-recovery-reacquire" class="btn btn-small btn-secondary">Re-lock Here</button>
+          <button id="btn-recovery-recal" class="btn btn-small btn-primary">Recalibrate</button>
+        </div>
+      </div>
+
+      <!-- Slim Bottom Quick Controls Bar -->
       <footer id="bottom-hud" class="hud-bar bottom-hud hidden">
         <div class="hud-group voice-chips" role="group" aria-label="Piano Voice">
           <button class="chip active" data-voice="0">Grand</button>
@@ -119,11 +169,12 @@
           <span><b id="metric-inf">0.0</b> ms inf</span>
           <span><b id="metric-lat">0.0</b> ms total</span>
           <span><b id="metric-voices">0</b> voices</span>
+          <span><b id="metric-track">UNTRACKED</b></span>
         </div>
         <div id="finger-states" class="finger-states"></div>
       </aside>
 
-      <!-- Settings & Recordings Drawer -->
+      <!-- Settings, Surfaces & Recordings Drawer -->
       <div id="settings-drawer" class="drawer hidden" role="dialog" aria-label="Settings">
         <div class="drawer-header">
           <h2>Studio Controls</h2>
@@ -131,6 +182,16 @@
         </div>
 
         <div class="drawer-body">
+          <section class="control-section">
+            <div class="section-head">
+              <h3>Smart Surface Memory</h3>
+              <span class="offline-badge">Local Only</span>
+            </div>
+            <div id="drawer-surfaces-list" class="recordings-list">
+              <p class="empty-msg">No saved surfaces yet. Open Calibrate and tap Save.</p>
+            </div>
+          </section>
+
           <section class="control-section">
             <h3>Contact Sensitivity</h3>
             <div class="preset-chips" role="group" aria-label="Playing Feel">
@@ -176,6 +237,14 @@
             <label class="toggle-row">
               <span>Mirror Camera Feed</span>
               <input id="toggle-mirror" type="checkbox" />
+            </label>
+            <label class="toggle-row">
+              <span>Lock Keyboard Placement</span>
+              <input id="toggle-lock" type="checkbox" />
+            </label>
+            <label class="toggle-row">
+              <span>Prefer Fullscreen</span>
+              <input id="toggle-fullscreen" type="checkbox" checked />
             </label>
           </section>
 
@@ -228,10 +297,10 @@
           </section>
 
           <section class="control-section">
-            <h3>Privacy &amp; Setup</h3>
+            <h3>Privacy &amp; Offline-First</h3>
             <p class="hint-text">
-              All camera frames, MediaPipe landmarks, contact detection, and audio synthesis run 100% locally in your browser.
-              On iPhone Safari, tap <strong>Share → Add to Home Screen</strong> to install TouchTone as a fullscreen PWA.
+              All camera frames, surface profiles, reference features, MediaPipe landmarks, and audio run 100% locally in your browser.
+              Nothing is uploaded to any server.
             </p>
           </section>
         </div>

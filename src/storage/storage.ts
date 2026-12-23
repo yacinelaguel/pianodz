@@ -1,6 +1,7 @@
-import { DEFAULT_CALIBRATION, type SurfaceCalibration } from '../core/homography';
+import { DEFAULT_CALIBRATION, cloneCalibration, type SurfaceCalibration } from '../core/homography';
 import { type SensitivityPresetName } from '../core/contactDetection';
 import { InstrumentVoice } from '../core/models';
+import { type SurfaceProfile } from '../core/surfaceProfile';
 
 export interface AppSettings {
   calibration: SurfaceCalibration;
@@ -14,6 +15,9 @@ export interface AppSettings {
   showLabels: boolean;
   showSkeleton: boolean;
   mirrorCamera: boolean;
+  keyboardLocked: boolean;
+  fullscreenPreferred: boolean;
+  lastSurfaceId: string | null;
 }
 
 export interface RecordedNoteEvent {
@@ -33,9 +37,11 @@ export interface PerformanceRecording {
 
 const SETTINGS_KEY = 'touchtone_web_settings_v1';
 const RECORDINGS_KEY = 'touchtone_web_recordings_v1';
+const SURFACES_KEY = 'touchtone_web_surfaces_v1';
+const MAX_SURFACES = 12;
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  calibration: { ...DEFAULT_CALIBRATION },
+  calibration: cloneCalibration(DEFAULT_CALIBRATION),
   sensitivity: 1.0,
   sensitivityPreset: 'BALANCED',
   startOctave: 3,
@@ -45,7 +51,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reverb: 0.24,
   showLabels: true,
   showSkeleton: true,
-  mirrorCamera: false
+  mirrorCamera: false,
+  keyboardLocked: false,
+  fullscreenPreferred: true,
+  lastSurfaceId: null
 };
 
 export function loadSettings(): AppSettings {
@@ -57,7 +66,7 @@ export function loadSettings(): AppSettings {
       ...DEFAULT_SETTINGS,
       ...parsed,
       calibration: {
-        ...DEFAULT_CALIBRATION,
+        ...cloneCalibration(DEFAULT_CALIBRATION),
         ...(parsed.calibration ?? {})
       }
     };
@@ -72,6 +81,54 @@ export function saveSettings(settings: AppSettings): void {
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function loadSurfaceProfiles(): SurfaceProfile[] {
+  try {
+    const raw = localStorage.getItem(SURFACES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as SurfaceProfile[]).filter(
+      (p) => p && typeof p.id === 'string' && typeof p.name === 'string' && p.calibration
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveSurfaceProfiles(profiles: SurfaceProfile[]): void {
+  try {
+    localStorage.setItem(SURFACES_KEY, JSON.stringify(profiles.slice(0, MAX_SURFACES)));
+  } catch {
+    // If localStorage is near quota due to patch signatures, strip oldest signatures and retry
+    try {
+      const compact = profiles.slice(0, MAX_SURFACES).map((p, idx) =>
+        idx >= 3 ? { ...p, referenceSignature: undefined } : p
+      );
+      localStorage.setItem(SURFACES_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore unrecoverable storage quota errors
+    }
+  }
+}
+
+export function upsertSurfaceProfile(profile: SurfaceProfile): SurfaceProfile[] {
+  const existing = loadSurfaceProfiles();
+  const idx = existing.findIndex((p) => p.id === profile.id);
+  const updated =
+    idx >= 0
+      ? existing.map((p, i) => (i === idx ? profile : p))
+      : [profile, ...existing];
+  updated.sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+  saveSurfaceProfiles(updated);
+  return updated;
+}
+
+export function deleteSurfaceProfile(id: string): SurfaceProfile[] {
+  const updated = loadSurfaceProfiles().filter((p) => p.id !== id);
+  saveSurfaceProfiles(updated);
+  return updated;
 }
 
 export function loadRecordings(): PerformanceRecording[] {
