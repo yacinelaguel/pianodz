@@ -8,6 +8,8 @@ const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/h
 const TIPS = [4, 8, 12, 16, 20];
 const STORE = 'pianodz-surface';
 const UNIT: Point[] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+// Shown until you lock your own surface: a wide keyboard low in the picture.
+const DEFAULT: Point[] = [[0.05, 0.55], [0.95, 0.55], [0.98, 0.9], [0.02, 0.9]];
 const CORNERS = ['far left', 'far right', 'near right', 'near left'];
 
 interface Finger extends Tap {
@@ -49,9 +51,9 @@ export function setupCamera(hooks: CameraHooks): { open: () => void; close: () =
   function load(): Point[] {
     try {
       const saved = JSON.parse(localStorage.getItem(STORE) ?? '[]');
-      return Array.isArray(saved) && saved.length === 4 ? saved : [];
+      return Array.isArray(saved) && saved.length === 4 ? saved : [...DEFAULT];
     } catch {
-      return [];
+      return [...DEFAULT];
     }
   }
 
@@ -66,7 +68,7 @@ export function setupCamera(hooks: CameraHooks): { open: () => void; close: () =
   const showHint = () => {
     hint.textContent = corners.length < 4
       ? `Tap ${corners.length + 1}/4: ${CORNERS[corners.length]} corner`
-      : 'Surface locked. Tap your fingers on the keys.';
+      : 'Tap a finger down on a key. To fit your table, press Relock surface.';
   };
 
   function releaseFingers(): void {
