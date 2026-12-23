@@ -104,8 +104,10 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const
   });
 }
 piano.addEventListener('contextmenu', (e) => e.preventDefault());
-// iOS Safari only allows sound to start from a finished touch.
-window.addEventListener('touchend', () => audio.unlock(), { passive: true });
+// Browsers only let sound start from a real gesture, and differ on which one counts.
+for (const type of ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown']) {
+  window.addEventListener(type, () => audio.unlock(), { capture: true, passive: true });
+}
 
 window.addEventListener('keydown', (e) => {
   const offset = TYPING_KEYS.indexOf(e.code);
@@ -160,15 +162,40 @@ toggle('names', (on) => piano.classList.toggle('no-names', !on));
 showSound();
 render();
 
-const camera = setupCamera({ octave: () => startOctave, press, release });
-byId('cam-open').addEventListener('click', () => {
-  releaseAll();
-  audio.unlock();
-  camera.open();
+const statusLine = byId('audio-status');
+audio.onStatus = () => (statusLine.textContent = audio.status);
+audio.onStatus();
+byId('test').addEventListener('click', () => {
+  for (const midi of [60, 64, 67]) {
+    audio.noteOn(midi, 0.8);
+    window.setTimeout(() => audio.noteOff(midi), 900);
+  }
 });
 
+const camera = setupCamera({ octave: () => startOctave, audioState: () => audio.state, press, release });
+const modeButton = byId('mode');
+function showMode(useCamera: boolean): void {
+  releaseAll();
+  byId('start').hidden = true;
+  byId('camera').hidden = !useCamera;
+  piano.hidden = useCamera;
+  modeButton.textContent = useCamera ? 'Keys' : 'Camera';
+  if (useCamera) camera.open();
+  else camera.close();
+}
+modeButton.addEventListener('click', () => showMode(Boolean(byId('camera').hidden)));
+byId('go').addEventListener('click', () => {
+  audio.unlock();
+  showMode(true);
+});
+byId('go-keys').addEventListener('click', () => showMode(false));
+
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
-  });
+  if (import.meta.env.PROD) {
+    window.addEventListener('load', () => void navigator.serviceWorker.register('./sw.js').catch(() => {}));
+  } else {
+    // In development an old worker would keep serving old files.
+    void navigator.serviceWorker.getRegistrations().then((all) => all.forEach((r) => void r.unregister()));
+    if ('caches' in window) void caches.keys().then((keys) => keys.forEach((k) => void caches.delete(k)));
+  }
 }

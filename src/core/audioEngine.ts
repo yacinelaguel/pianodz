@@ -75,11 +75,48 @@ export class PianoAudioEngine {
   private reverbMix = 0.24;
   private sustainPedal = false;
 
+  private output: AudioNode | null = null;
+  private meter: AnalyserNode | null = null;
+  private simple = false;
+  private checked = false;
+  private error = '';
+  private readonly pending = new Set<number>();
+  /** Called whenever the audio state may have changed. */
+  onStatus: () => void = () => {};
+
+  get state(): string {
+    return this.ctx?.state ?? 'not started';
+  }
+
+  get status(): string {
+    if (this.error) return `Audio: Error: ${this.error}`;
+    if (this.ctx?.state !== 'running') return 'Audio: Locked — tap to enable';
+    return this.simple ? 'Audio: Ready (simple tone)' : 'Audio: Ready';
+  }
+
+  private resume(ctx: AudioContext): Promise<void> {
+    return ctx.resume().then(
+      () => this.onStatus(),
+      (e) => {
+        this.error = String(e);
+        this.onStatus();
+      }
+    );
+  }
+
   unlock(): AudioContext {
     if (!this.ctx) {
+      // iPhone: play even with the silent switch on.
+      const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession;
+      if (session) session.type = 'playback';
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
 
+      this.ctx.onstatechange = () => this.onStatus();
+      this.meter = this.ctx.createAnalyser();
+      this.meter.connect(this.ctx.destination);
+      this.output = this.meter;
+      try {
       const compressor = this.ctx.createDynamicsCompressor();
       compressor.threshold.value = -10;
       compressor.knee.value = 18;
@@ -100,13 +137,22 @@ export class PianoAudioEngine {
       this.wetGain.connect(this.convolver);
       this.convolver.connect(this.masterGain);
       this.masterGain.connect(compressor);
-      compressor.connect(this.ctx.destination);
+      compressor.connect(this.meter);
 
       this.applyReverbMix();
+      } catch (e) {
+        console.error('Piano synth failed, using simple tone', e);
+        this.simple = true;
+      }
     }
 
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+    // Covers 'suspended' and iOS 'interrupted'.
+    if (this.ctx.state !== 'running') {
+      const tick = this.ctx.createBufferSource();
+      tick.buffer = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+      tick.connect(this.ctx.destination);
+      tick.start();
+      void this.resume(this.ctx);
     }
     return this.ctx;
   }
@@ -142,7 +188,68 @@ export class PianoAudioEngine {
   }
 
   noteOn(midiNote: number, velocity = 0.75): void {
-    const ctx = this.unlock();
+    try {
+      const ctx = this.unlock();
+      if (ctx.state === 'running') return this.sound(ctx, midiNote, velocity);
+      // Never schedule into a frozen clock: wait until it runs.
+      this.pending.add(midiNote);
+      void this.resume(ctx).then(() => {
+        if (ctx.state !== 'running') return;
+        this.sound(ctx, midiNote, velocity);
+        if (!this.pending.delete(midiNote)) this.releaseVoiceImmediate(midiNote);
+      });
+    } catch (e) {
+      this.error = e instanceof Error ? e.message : String(e);
+      this.onStatus();
+    }
+  }
+
+  private sound(ctx: AudioContext, midiNote: number, velocity: number): void {
+    if (!this.simple) {
+      try {
+        this.synth(ctx, midiNote, velocity);
+        this.checkOutput(midiNote);
+        return;
+      } catch (e) {
+        console.error('Piano synth failed, using simple tone', e);
+        this.simple = true;
+        this.onStatus();
+      }
+    }
+    this.beep(ctx, midiNote);
+  }
+
+  /** Plain oscillator straight to the speakers. */
+  private beep(ctx: AudioContext, midiNote: number): void {
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.value = midiToFrequency(midiNote);
+    gain.gain.setValueAtTime(0.25, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.9);
+  }
+
+  /** Once: if the first piano note produces no signal, switch to the simple tone. */
+  private checkOutput(midiNote: number): void {
+    if (this.checked || !this.meter || !this.output) return;
+    this.checked = true;
+    window.setTimeout(() => {
+      const data = new Float32Array(this.meter!.fftSize);
+      this.meter!.getFloatTimeDomainData(data);
+      if (this.ctx?.state === 'running' && data.every((v) => Math.abs(v) < 1e-5)) {
+        this.simple = true;
+        this.beep(this.ctx, midiNote);
+        this.onStatus();
+      }
+    }, 120);
+  }
+
+  private synth(ctx: AudioContext, midiNote: number, velocity: number): void {
     const now = ctx.currentTime;
     const vel = clamp(velocity, 0.15, 1.0);
     const params = VOICE_PRESETS[this.voicePreset];
@@ -270,6 +377,7 @@ export class PianoAudioEngine {
   }
 
   noteOff(midiNote: number): void {
+    this.pending.delete(midiNote);
     if (this.sustainPedal) {
       this.sustainedNotes.add(midiNote);
       return;

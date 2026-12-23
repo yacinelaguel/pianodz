@@ -1,4 +1,6 @@
 import { homography, isConvex, project, type Point } from './core/homography';
+import { midiToNoteLabel } from './core/models';
+import { newTap, stepTap, type Tap } from './core/tap';
 import { PianoKeyboard, type PianoKey } from './core/pianoKeyboard';
 
 const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
@@ -8,23 +10,21 @@ const STORE = 'pianodz-surface';
 const UNIT: Point[] = [[0, 0], [1, 0], [1, 1], [0, 1]];
 const CORNERS = ['far left', 'far right', 'near right', 'near left'];
 
-interface Finger {
+interface Finger extends Tap {
   x: number;
-  y: number;
-  t: number;
-  falling: boolean;
-  /** Height at which the key was pressed; null while the finger is up. */
-  pressY: number | null;
   seen: number;
+  /** The key this finger is holding. */
+  midi: number | null;
 }
 
 export interface CameraHooks {
   octave: () => number;
+  audioState: () => string;
   press: (source: string, midi: number) => void;
   release: (source: string) => void;
 }
 
-export function setupCamera(hooks: CameraHooks): { open: () => void } {
+export function setupCamera(hooks: CameraHooks): { open: () => void; close: () => void } {
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
   const view = $('camera');
   const canvas = $<HTMLCanvasElement>('cam-view');
@@ -40,6 +40,10 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
   let corners: Point[] = load(); // fractions of the video frame
   let blackKeys = false;
   let sensitivity = 2;
+  let state = 'off';
+  let engine = '';
+  let last = 'none';
+  let flash = 0;
   const fingers = new Map<string, Finger>();
 
   function load(): Point[] {
@@ -61,7 +65,7 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
 
   const showHint = () => {
     hint.textContent = corners.length < 4
-      ? `Tap the ${CORNERS[corners.length]} corner of your keyboard area`
+      ? `Tap ${corners.length + 1}/4: ${CORNERS[corners.length]} corner`
       : 'Surface locked. Tap your fingers on the keys.';
   };
 
@@ -75,9 +79,14 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
     view.hidden = false;
     hint.textContent = 'Starting camera…';
     try {
-      const media = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 960 } }
-      });
+      state = 'requesting';
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera needs HTTPS or localhost');
+      const media = await navigator.mediaDevices
+        .getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 960 } } })
+        .catch((e) => {
+          if (e.name === 'NotAllowedError') throw e;
+          return navigator.mediaDevices.getUserMedia({ video: true });
+        });
       if (mine !== session) return media.getTracks().forEach((t) => t.stop());
       stream = media;
       video.srcObject = media;
@@ -86,18 +95,30 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
         hint.textContent = 'Loading hand tracking…';
         const vision = await import(/* @vite-ignore */ `${VISION}/vision_bundle.mjs`);
         const files = await vision.FilesetResolver.forVisionTasks(`${VISION}/wasm`);
-        detector = await vision.HandLandmarker.createFromOptions(files, {
-          baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' },
-          runningMode: 'VIDEO',
-          numHands: 2
-        });
+        const create = (delegate: 'GPU' | 'CPU') =>
+          vision.HandLandmarker.createFromOptions(files, {
+            baseOptions: { modelAssetPath: MODEL, delegate },
+            runningMode: 'VIDEO',
+            numHands: 2
+          });
+        try {
+          detector = await create('GPU');
+          engine = 'GPU';
+        } catch (e) {
+          console.warn('GPU hand tracking failed, using CPU', e);
+          detector = await create('CPU');
+          engine = 'CPU';
+        }
       }
       if (mine !== session) return;
+      state = 'on';
       showHint();
       requestAnimationFrame(() => frame(mine, -1));
     } catch (error) {
       console.error(error);
-      hint.textContent = 'Could not start. Allow the camera, check your internet, then close and reopen.';
+      if (mine !== session) return;
+      state = 'error';
+      hint.textContent = `Could not start: ${error instanceof Error ? error.message : error}. Allow the camera, check internet, then tap Keys and Camera again.`;
     }
   }
 
@@ -106,7 +127,7 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
     releaseFingers();
     stream?.getTracks().forEach((t) => t.stop());
     stream = null;
-    view.hidden = true;
+    state = 'off';
   }
 
   function frame(mine: number, lastVideoTime: number): void {
@@ -136,38 +157,27 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
           const id = `cam-${side}-${tip}`;
           const x = marks[tip].x * w;
           const y = marks[tip].y * h;
-          const old = fingers.get(id);
-          const f: Finger = old ?? { x, y, t: now, falling: false, pressY: null, seen: now };
+          const f: Finger = fingers.get(id) ?? { ...newTap(y, now), x, seen: now, midi: null };
           // Light smoothing against camera jitter.
-          const nx = f.x + (x - f.x) * 0.6;
-          const ny = f.y + (y - f.y) * 0.6;
-          const speed = old ? (ny - f.y) / size / Math.max(0.001, (now - f.t) / 1000) : 0;
-          Object.assign(f, { x: nx, y: ny, t: now, seen: now });
+          f.x += (x - f.x) * 0.6;
+          f.seen = now;
           fingers.set(id, f);
-
-          if (f.pressY !== null) {
-            // The note stays locked until the finger clearly lifts.
-            if (f.pressY - ny > size * 0.12) {
-              f.pressY = null;
-              hooks.release(id);
-            } else {
-              f.pressY = Math.max(f.pressY, ny);
-            }
-          } else if (speed > 1.6 - sensitivity * 0.4) {
-            f.falling = true;
-          } else if (f.falling && speed < 0.25) {
-            // Moving down and then stopping is a tap.
-            f.falling = false;
-            const key = toKeys && hit(keyboard, project(toKeys, [nx, ny]));
+          const event = stepTap(f, y, now, size, sensitivity);
+          if (event === 'release') {
+            f.midi = null;
+            hooks.release(id);
+          } else if (event === 'press') {
+            const key = toKeys && hit(keyboard, project(toKeys, [f.x, f.y]));
             if (key) {
-              f.pressY = ny;
+              // The note stays locked until the finger lifts.
+              f.midi = key.midiNote;
               hooks.press(id, key.midiNote);
+              last = midiToNoteLabel(key.midiNote);
+              $('cam-played').textContent = `Played: ${last}`;
+              flash = now;
             }
           }
-          if (f.pressY !== null && toKeys) {
-            const key = hit(keyboard, project(toKeys, [f.x, f.y]));
-            if (key) down.add(key.midiNote);
-          }
+          if (f.midi !== null) down.add(f.midi);
         }
       });
 
@@ -182,9 +192,23 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
         for (const key of keyboard.whiteKeys) draw(toImage, key, down.has(key.midiNote));
         if (blackKeys) for (const key of keyboard.blackKeys) draw(toImage, key, down.has(key.midiNote));
       }
-      ctx.fillStyle = '#facc15';
-      for (const [x, y] of px) dot(x, y, 8);
-      for (const f of fingers.values()) dot(f.x, f.y, 6);
+      ctx.strokeStyle = ctx.fillStyle = '#facc15';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      px.forEach((p) => ctx.lineTo(...p));
+      if (px.length === 4) ctx.closePath();
+      ctx.stroke();
+      ctx.font = 'bold 24px system-ui';
+      px.forEach(([x, y], i) => {
+        dot(x, y, 9);
+        ctx.fillText(String(i + 1), x + 16, y - 10);
+      });
+      for (const f of fingers.values()) {
+        ctx.fillStyle = f.midi === null ? '#facc15' : '#22c55e';
+        dot(f.x, f.y, f.midi === null ? 6 : 14);
+      }
+      if (now - flash > 900) $('cam-played').textContent = '';
+      $('cam-debug').textContent = `Camera: ${state} (${engine}) · Hands: ${hands.landmarks.length} · Audio: ${hooks.audioState()} · Last: ${last}`;
     }
     requestAnimationFrame(() => frame(mine, time));
   }
@@ -252,10 +276,11 @@ export function setupCamera(hooks: CameraHooks): { open: () => void } {
   $<HTMLInputElement>('cam-sense').addEventListener('input', (e) => {
     sensitivity = Number((e.target as HTMLInputElement).value);
   });
-  $('cam-close').addEventListener('click', close);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && !view.hidden) close();
+    if (view.hidden) return;
+    if (document.hidden) close();
+    else void open();
   });
 
-  return { open: () => void open() };
+  return { open: () => void open(), close };
 }
