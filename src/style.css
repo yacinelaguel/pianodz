@@ -542,6 +542,18 @@ select {
   pointer-events: none;
 }
 
+.preset-chips {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.preset-chips .chip {
+  flex: 1;
+  text-align: center;
+  justify-content: center;
+}
+
 @media (max-width: 520px) {
   .hud-bar {
     gap: 4px;

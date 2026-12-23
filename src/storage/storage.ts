@@ -1,9 +1,11 @@
 import { DEFAULT_CALIBRATION, type SurfaceCalibration } from '../core/homography';
+import { type SensitivityPresetName } from '../core/contactDetection';
 import { InstrumentVoice } from '../core/models';
 
 export interface AppSettings {
   calibration: SurfaceCalibration;
   sensitivity: number;
+  sensitivityPreset: SensitivityPresetName;
   startOctave: number;
   octaveCount: number;
   voice: InstrumentVoice;
@@ -35,6 +37,7 @@ const RECORDINGS_KEY = 'touchtone_web_recordings_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   calibration: { ...DEFAULT_CALIBRATION },
   sensitivity: 1.0,
+  sensitivityPreset: 'BALANCED',
   startOctave: 3,
   octaveCount: 2,
   voice: InstrumentVoice.CONCERT_GRAND,

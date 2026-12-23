@@ -2,10 +2,18 @@ import './style.css';
 import { PianoAudioEngine } from './core/audioEngine';
 import {
   ContactDetectionEngine,
+  SENSITIVITY_PRESETS,
   createContactConfig,
-  type FingerContactStatus
+  createContactConfigFromPreset,
+  type FingerContactStatus,
+  type SensitivityPresetName
 } from './core/contactDetection';
-import { FingertipTracker, type DetectedHand } from './core/fingertipTracker';
+import { evaluateFramingGuidance } from './core/framingGuidance';
+import {
+  FingertipTracker,
+  type DetectedHand,
+  type HandPresenceState
+} from './core/fingertipTracker';
 import {
   DEFAULT_CALIBRATION,
   SurfaceTransformer,
@@ -40,6 +48,20 @@ const STATE_SHORT: Record<FingerContactStatus['state'], string> = {
   PRESSED: 'PRS',
   RELEASING: 'REL',
   LOST_TRACKING: 'LST'
+};
+
+const PRESENCE_SHORT: Record<HandPresenceState, string> = {
+  VISIBLE: 'VIS',
+  TEMPORARILY_MISSING: 'MISS',
+  OUT_OF_FRAME: 'OUT',
+  REACQUIRING: 'REACQ'
+};
+
+const PRESENCE_COLORS: Record<HandPresenceState, string> = {
+  VISIBLE: '#22c55e',
+  TEMPORARILY_MISSING: '#f59e0b',
+  OUT_OF_FRAME: '#64748b',
+  REACQUIRING: '#38bdf8'
 };
 
 class TouchToneApp {
@@ -125,7 +147,9 @@ class TouchToneApp {
 
   private applySettingsToEngines(): void {
     this.transformer = new SurfaceTransformer(this.settings.calibration);
-    this.contactEngine.updateConfig(createContactConfig(this.settings.sensitivity));
+    this.contactEngine.updateConfig(
+      createContactConfigFromPreset(this.settings.sensitivityPreset)
+    );
     const newKb = new PianoKeyboard(this.settings.startOctave, this.settings.octaveCount);
     this.dispatchNoteEvents(this.mapper.updateKeyboard(newKb, performance.now()));
     this.audio.setVoicePreset(this.settings.voice);
@@ -182,6 +206,11 @@ class TouchToneApp {
     document.querySelectorAll('.voice-chips .chip').forEach((btn) => {
       const v = Number((btn as HTMLElement).dataset.voice);
       btn.classList.toggle('active', v === this.settings.voice);
+    });
+
+    document.querySelectorAll('.preset-chips .chip').forEach((btn) => {
+      const p = (btn as HTMLElement).dataset.preset as SensitivityPresetName | undefined;
+      btn.classList.toggle('active', p === this.settings.sensitivityPreset);
     });
   }
 
@@ -255,6 +284,19 @@ class TouchToneApp {
           el.classList.toggle('active', el === btn);
         });
         this.persistSettings();
+      });
+    });
+
+    document.querySelectorAll('.preset-chips .chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = (btn as HTMLElement).dataset.preset as SensitivityPresetName | undefined;
+        if (!preset || !(preset in SENSITIVITY_PRESETS)) return;
+        this.settings.sensitivityPreset = preset;
+        this.settings.sensitivity = SENSITIVITY_PRESETS[preset].sensitivityMultiplier;
+        this.contactEngine.updateConfig(createContactConfigFromPreset(preset));
+        this.syncSettingsUI();
+        this.persistSettings();
+        this.showToast(`Feel set to ${SENSITIVITY_PRESETS[preset].label}.`);
       });
     });
 
@@ -695,6 +737,32 @@ class TouchToneApp {
           }
           this.dispatchNoteEvents(noteEvents);
           this.lastPipelineMs = performance.now() - tPipe;
+
+          // Discreet Stand-and-Play framing guidance
+          const handPoints = frame.hands.flatMap((h) => [
+            h.imageLandmarks[0],
+            h.imageLandmarks[8],
+            h.imageLandmarks[12],
+            h.imageLandmarks[16],
+            h.imageLandmarks[20]
+          ]).filter((p): p is NonNullable<typeof p> => Boolean(p));
+          const avgConf =
+            frame.hands.length > 0
+              ? frame.hands.reduce((acc, h) => acc + h.confidence, 0) / frame.hands.length
+              : 0;
+          const guidance = evaluateFramingGuidance(
+            this.transformer.quality,
+            handPoints,
+            frame.hands.length,
+            avgConf
+          );
+          if (guidance.isOptimal) {
+            this.setStatus('live', `Ready · ${this.settings.octaveCount} oct`);
+          } else if (guidance.status === 'CALIBRATION_INVALID') {
+            this.setStatus('error', guidance.message);
+          } else {
+            this.setStatus('loading', guidance.message);
+          }
         }
       }
 
@@ -735,14 +803,22 @@ class TouchToneApp {
     this.metricLat.textContent = (this.lastInferenceMs + this.lastPipelineMs).toFixed(1);
     this.metricVoices.textContent = String(this.audio.getActiveVoiceCount());
 
-    this.fingerStatesEl.innerHTML = this.latestStatuses
-      .map((s) => {
-        const bg = CONTACT_STATE_COLORS[s.state];
-        const side = s.fingerId.handSide === 'LEFT' ? 'L' : 'R';
-        const finger = s.fingerId.fingerType[0];
-        return `<span class="finger-badge" style="background:${bg}">${side}${finger}:${STATE_SHORT[s.state]}</span>`;
-      })
-      .join('');
+    const leftPresence = this.tracker.getHandPresence('LEFT');
+    const rightPresence = this.tracker.getHandPresence('RIGHT');
+    const presenceBadges = [
+      `<span class="finger-badge" style="background:${PRESENCE_COLORS[leftPresence]}">L:${PRESENCE_SHORT[leftPresence]}</span>`,
+      `<span class="finger-badge" style="background:${PRESENCE_COLORS[rightPresence]}">R:${PRESENCE_SHORT[rightPresence]}</span>`
+    ];
+
+    const fingerBadges = this.latestStatuses.map((s) => {
+      const bg = CONTACT_STATE_COLORS[s.state];
+      const side = s.fingerId.handSide === 'LEFT' ? 'L' : 'R';
+      const finger = s.fingerId.fingerType[0];
+      const rt = s.retriggerCount > 0 ? `×${s.retriggerCount}` : '';
+      return `<span class="finger-badge" style="background:${bg}">${side}${finger}:${STATE_SHORT[s.state]}${rt}</span>`;
+    });
+
+    this.fingerStatesEl.innerHTML = [...presenceBadges, ...fingerBadges].join('');
   }
 
   private showToast(message: string): void {

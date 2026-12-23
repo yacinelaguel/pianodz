@@ -265,6 +265,22 @@ export class OverlayRenderer {
         ctx.fillStyle = 'rgba(248, 250, 252, 0.7)';
         ctx.fill();
       }
+
+      // Draw crisp L / R hand badge near wrist landmark 0
+      const wrist = normToCanvas(pts[0], rect);
+      const badgeLabel = hand.side === 'LEFT' ? 'L' : 'R';
+      ctx.beginPath();
+      ctx.arc(wrist.x, wrist.y, 10, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = hand.side === 'LEFT' ? '#38bdf8' : '#22c55e';
+      ctx.stroke();
+      ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(badgeLabel, wrist.x, wrist.y + 0.5);
     }
     ctx.restore();
   }

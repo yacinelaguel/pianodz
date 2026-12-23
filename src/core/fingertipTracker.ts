@@ -23,6 +23,12 @@ export interface HandTrackingFrame {
   inferenceTimeMs: number;
 }
 
+export type HandPresenceState =
+  | 'VISIBLE'
+  | 'TEMPORARILY_MISSING'
+  | 'OUT_OF_FRAME'
+  | 'REACQUIRING';
+
 export interface TrackedFingertip {
   fingerId: FingerId;
   position: Point2D;
@@ -39,33 +45,49 @@ export interface TrackedFingertip {
 
 /**
  * Converts raw MediaPipe 21-landmark frames into temporally smoothed fingertip kinematics.
- * Applies exponential moving average (EMA) smoothing and rejects velocity spikes after dropouts.
+ * Tracks independent per-hand lifecycle states (VISIBLE, TEMPORARILY_MISSING, OUT_OF_FRAME,
+ * REACQUIRING), immediately purges stale coordinates when a hand leaves the frame, and
+ * resets velocity on re-entry to prevent jump spikes and phantom strikes.
  */
 export class FingertipTracker {
   private readonly positionAlpha: number;
   private readonly velocityAlpha: number;
   private readonly maxContinuousGapMs: number;
   private readonly maxJumpDistance: number;
+  private readonly outOfFrameTimeoutMs: number;
+
   private readonly lastTips = new Map<string, TrackedFingertip>();
+  private readonly handLastSeenMs = new Map<HandSide, number>();
+  private readonly handPresence = new Map<HandSide, HandPresenceState>();
 
   constructor(
     positionAlpha = 0.62,
     velocityAlpha = 0.55,
     maxContinuousGapMs = 120,
-    maxJumpDistance = 0.25
+    maxJumpDistance = 0.25,
+    outOfFrameTimeoutMs = 180
   ) {
     this.positionAlpha = positionAlpha;
     this.velocityAlpha = velocityAlpha;
     this.maxContinuousGapMs = maxContinuousGapMs;
     this.maxJumpDistance = maxJumpDistance;
+    this.outOfFrameTimeoutMs = outOfFrameTimeoutMs;
   }
 
   update(frame: HandTrackingFrame): TrackedFingertip[] {
     const output: TrackedFingertip[] = [];
     const seenKeys = new Set<string>();
+    const visibleSides = new Set<HandSide>();
 
     for (const hand of frame.hands) {
       if (hand.imageLandmarks.length < 21) continue;
+      visibleSides.add(hand.side);
+
+      const lastSeen = this.handLastSeenMs.get(hand.side);
+      const wasMissing =
+        lastSeen !== undefined && frame.timestampMs - lastSeen > this.maxContinuousGapMs;
+      this.handLastSeenMs.set(hand.side, frame.timestampMs);
+      this.handPresence.set(hand.side, wasMissing ? 'REACQUIRING' : 'VISIBLE');
 
       for (const spec of FINGER_SPECS) {
         const id = makeFingerId(hand.side, spec.type);
@@ -79,6 +101,7 @@ export class FingertipTracker {
         const tip2D: Point2D = { x: tip.x, y: tip.y };
         const isDiscontinuous =
           !prev ||
+          wasMissing ||
           frame.timestampMs - prev.timestampMs > this.maxContinuousGapMs ||
           distance2D(tip2D, prev.position) > this.maxJumpDistance;
 
@@ -101,9 +124,15 @@ export class FingertipTracker {
         const rawVy = isDiscontinuous ? 0 : (smoothedPos.y - prev.position.y) / dtSec;
         const rawVz = isDiscontinuous ? 0 : (smoothedDepth - prev.relativeDepth) / dtSec;
 
-        const vx = isDiscontinuous ? 0 : prev.velocityX + this.velocityAlpha * (rawVx - prev.velocityX);
-        const vy = isDiscontinuous ? 0 : prev.velocityY + this.velocityAlpha * (rawVy - prev.velocityY);
-        const vz = isDiscontinuous ? 0 : prev.depthVelocity + this.velocityAlpha * (rawVz - prev.depthVelocity);
+        const vx = isDiscontinuous
+          ? 0
+          : prev.velocityX + this.velocityAlpha * (rawVx - prev.velocityX);
+        const vy = isDiscontinuous
+          ? 0
+          : prev.velocityY + this.velocityAlpha * (rawVy - prev.velocityY);
+        const vz = isDiscontinuous
+          ? 0
+          : prev.depthVelocity + this.velocityAlpha * (rawVz - prev.depthVelocity);
 
         const tracked: TrackedFingertip = {
           fingerId: id,
@@ -124,8 +153,26 @@ export class FingertipTracker {
       }
     }
 
+    // Update missing / out-of-frame state independently per hand
+    for (const side of ['LEFT', 'RIGHT'] as const) {
+      if (!visibleSides.has(side)) {
+        const lastSeen = this.handLastSeenMs.get(side);
+        if (lastSeen !== undefined) {
+          const gap = frame.timestampMs - lastSeen;
+          if (gap > this.outOfFrameTimeoutMs) {
+            this.handPresence.set(side, 'OUT_OF_FRAME');
+            for (const spec of FINGER_SPECS) {
+              this.lastTips.delete(`${side}_${spec.type}`);
+            }
+          } else {
+            this.handPresence.set(side, 'TEMPORARILY_MISSING');
+          }
+        }
+      }
+    }
+
     for (const [key, tip] of this.lastTips.entries()) {
-      if (!seenKeys.has(key) && frame.timestampMs - tip.timestampMs > 350) {
+      if (!seenKeys.has(key) && frame.timestampMs - tip.timestampMs > this.outOfFrameTimeoutMs) {
         this.lastTips.delete(key);
       }
     }
@@ -133,8 +180,14 @@ export class FingertipTracker {
     return output;
   }
 
+  getHandPresence(side: HandSide): HandPresenceState {
+    return this.handPresence.get(side) ?? 'OUT_OF_FRAME';
+  }
+
   reset(): void {
     this.lastTips.clear();
+    this.handLastSeenMs.clear();
+    this.handPresence.clear();
   }
 }
 

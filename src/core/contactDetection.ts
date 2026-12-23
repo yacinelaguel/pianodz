@@ -24,6 +24,70 @@ export interface ContactConfig {
   minContactScore: number;
 }
 
+export type SensitivityPresetName = 'EASY_PLAY' | 'BALANCED' | 'PRECISE';
+
+export interface SensitivityPresetParams {
+  label: string;
+  sensitivityMultiplier: number;
+  releaseVelocityY: number;
+  releaseLiftDisplacement: number;
+  confirmCandidateMs: number;
+  minHoldMs: number;
+  retriggerCooldownMs: number;
+  minContactScore: number;
+}
+
+export const SENSITIVITY_PRESETS: Record<SensitivityPresetName, SensitivityPresetParams> = {
+  EASY_PLAY: {
+    label: 'Easy Play',
+    sensitivityMultiplier: 1.32,
+    releaseVelocityY: -0.09,
+    releaseLiftDisplacement: 0.01,
+    confirmCandidateMs: 14,
+    minHoldMs: 24,
+    retriggerCooldownMs: 18,
+    minContactScore: 0.42
+  },
+  BALANCED: {
+    label: 'Balanced',
+    sensitivityMultiplier: 1.0,
+    releaseVelocityY: -0.13,
+    releaseLiftDisplacement: 0.015,
+    confirmCandidateMs: 18,
+    minHoldMs: 32,
+    retriggerCooldownMs: 28,
+    minContactScore: 0.5
+  },
+  PRECISE: {
+    label: 'Precise',
+    sensitivityMultiplier: 0.8,
+    releaseVelocityY: -0.17,
+    releaseLiftDisplacement: 0.022,
+    confirmCandidateMs: 28,
+    minHoldMs: 45,
+    retriggerCooldownMs: 48,
+    minContactScore: 0.62
+  }
+};
+
+export function createContactConfigFromPreset(presetName: SensitivityPresetName): ContactConfig {
+  const preset = SENSITIVITY_PRESETS[presetName];
+  const inv = 1.0 / preset.sensitivityMultiplier;
+  return {
+    approachVelocityY: 0.2 * inv,
+    impactDecelerationThreshold: 2.3 * inv,
+    minConfidence: 0.45,
+    releaseVelocityY: preset.releaseVelocityY,
+    releaseLiftDisplacement: preset.releaseLiftDisplacement,
+    confirmCandidateMs: preset.confirmCandidateMs,
+    minHoldMs: preset.minHoldMs,
+    retriggerCooldownMs: preset.retriggerCooldownMs,
+    lostTrackingTimeoutMs: 160,
+    maxLateralSlideVelocity: 0.9,
+    minContactScore: preset.minContactScore
+  };
+}
+
 export function createContactConfig(sensitivity = 1.0): ContactConfig {
   const s = clamp(sensitivity, 0.5, 1.5);
   const inv = 1.0 / s;
