@@ -1,5 +1,6 @@
 import { DEFAULT_CALIBRATION, cloneCalibration, type SurfaceCalibration } from '../core/homography';
 import { type SensitivityPresetName } from '../core/contactDetection';
+import { DEFAULT_FIXED_FINGER_NOTES, type InteractionMode } from '../core/interactionMode';
 import { InstrumentVoice } from '../core/models';
 import { type SurfaceProfile } from '../core/surfaceProfile';
 
@@ -7,6 +8,8 @@ export interface AppSettings {
   calibration: SurfaceCalibration;
   sensitivity: number;
   sensitivityPreset: SensitivityPresetName;
+  interactionMode: InteractionMode;
+  fixedFingerNotes: Record<string, number>;
   startOctave: number;
   octaveCount: number;
   voice: InstrumentVoice;
@@ -44,6 +47,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   calibration: cloneCalibration(DEFAULT_CALIBRATION),
   sensitivity: 1.0,
   sensitivityPreset: 'BALANCED',
+  interactionMode: 'SMART_PIANO',
+  fixedFingerNotes: { ...DEFAULT_FIXED_FINGER_NOTES },
   startOctave: 3,
   octaveCount: 2,
   voice: InstrumentVoice.CONCERT_GRAND,
@@ -68,6 +73,10 @@ export function loadSettings(): AppSettings {
       calibration: {
         ...cloneCalibration(DEFAULT_CALIBRATION),
         ...(parsed.calibration ?? {})
+      },
+      fixedFingerNotes: {
+        ...DEFAULT_FIXED_FINGER_NOTES,
+        ...(parsed.fixedFingerNotes ?? {})
       }
     };
   } catch {
@@ -101,7 +110,6 @@ export function saveSurfaceProfiles(profiles: SurfaceProfile[]): void {
   try {
     localStorage.setItem(SURFACES_KEY, JSON.stringify(profiles.slice(0, MAX_SURFACES)));
   } catch {
-    // If localStorage is near quota due to patch signatures, strip oldest signatures and retry
     try {
       const compact = profiles.slice(0, MAX_SURFACES).map((p, idx) =>
         idx >= 3 ? { ...p, referenceSignature: undefined } : p

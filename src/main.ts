@@ -21,9 +21,18 @@ import {
   computeFullSurfaceCalibration,
   getCorners
 } from './core/homography';
+import {
+  ALL_FINGER_KEYS,
+  DEFAULT_FIXED_FINGER_NOTES,
+  FINGER_DISPLAY_NAMES,
+  INTERACTION_MODE_META,
+  getFingerColor,
+  getFingerShortLabel,
+  type InteractionMode
+} from './core/interactionMode';
 import { InstrumentVoice, clamp, midiToNoteLabel, type Point2D } from './core/models';
 import { PianoKeyboard } from './core/pianoKeyboard';
-import { PianoMapper, type PianoNoteEvent } from './core/pianoMapper';
+import { PianoMapper, detectFingerCollisions, type PianoNoteEvent } from './core/pianoMapper';
 import {
   createSurfaceProfile,
   evaluateProfileCompatibility,
@@ -99,8 +108,10 @@ class TouchToneApp {
   private readonly metricInf = document.getElementById('metric-inf') as HTMLElement;
   private readonly metricLat = document.getElementById('metric-lat') as HTMLElement;
   private readonly metricVoices = document.getElementById('metric-voices') as HTMLElement;
+  private readonly metricMode = document.getElementById('metric-mode') as HTMLElement;
   private readonly metricTrack = document.getElementById('metric-track') as HTMLElement;
   private readonly fingerStatesEl = document.getElementById('finger-states') as HTMLElement;
+  private readonly fixedFingerContainer = document.getElementById('fixed-finger-assignments') as HTMLElement;
   private readonly settingsDrawer = document.getElementById('settings-drawer') as HTMLElement;
   private readonly drawerSurfacesList = document.getElementById('drawer-surfaces-list') as HTMLElement;
   private readonly recordingsList = document.getElementById('recordings-list') as HTMLElement;
@@ -134,6 +145,8 @@ class TouchToneApp {
 
   private latestHands: DetectedHand[] = [];
   private latestStatuses: FingerContactStatus[] = [];
+  private latestAmbiguousFingers = new Set<string>();
+  private latestTargetMidi = new Map<string, number>();
 
   private isRecording = false;
   private recordingStartMs = 0;
@@ -157,6 +170,7 @@ class TouchToneApp {
 
     this.applySettingsToEngines();
     this.syncSettingsUI();
+    this.renderFixedFingerEditor();
     this.renderSurfacesUI();
     this.renderRecordingsList();
     this.bindEvents();
@@ -180,6 +194,8 @@ class TouchToneApp {
     this.contactEngine.updateConfig(
       createContactConfigFromPreset(this.settings.sensitivityPreset)
     );
+    this.mapper.setFixedFingerNotes(this.settings.fixedFingerNotes);
+    this.dispatchNoteEvents(this.mapper.setInteractionMode(this.settings.interactionMode, performance.now()));
     const newKb = new PianoKeyboard(this.settings.startOctave, this.settings.octaveCount);
     this.dispatchNoteEvents(this.mapper.updateKeyboard(newKb, performance.now()));
     this.audio.setVoicePreset(this.settings.voice);
@@ -241,6 +257,11 @@ class TouchToneApp {
       this.settings.calibration.offsetY
     );
 
+    document.querySelectorAll('.mode-chips .chip').forEach((btn) => {
+      const m = (btn as HTMLElement).dataset.mode as InteractionMode | undefined;
+      btn.classList.toggle('active', m === this.settings.interactionMode);
+    });
+
     document.querySelectorAll('.voice-chips .chip').forEach((btn) => {
       const v = Number((btn as HTMLElement).dataset.voice);
       btn.classList.toggle('active', v === this.settings.voice);
@@ -250,6 +271,43 @@ class TouchToneApp {
       const p = (btn as HTMLElement).dataset.preset as SensitivityPresetName | undefined;
       btn.classList.toggle('active', p === this.settings.sensitivityPreset);
     });
+  }
+
+  private renderFixedFingerEditor(): void {
+    if (!this.fixedFingerContainer) return;
+    this.fixedFingerContainer.innerHTML = '';
+    for (const fKey of ALL_FINGER_KEYS) {
+      const row = document.createElement('div');
+      row.className = 'fixed-finger-row';
+
+      const label = document.createElement('span');
+      label.className = 'fixed-finger-label';
+      const dot = document.createElement('span');
+      dot.className = 'finger-color-dot';
+      dot.style.background = getFingerColor(fKey);
+      const text = document.createElement('span');
+      text.textContent = FINGER_DISPLAY_NAMES[fKey];
+      label.append(dot, text);
+
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `${FINGER_DISPLAY_NAMES[fKey]} note`);
+      for (let midi = 36; midi <= 84; midi++) {
+        const opt = document.createElement('option');
+        opt.value = String(midi);
+        opt.textContent = midiToNoteLabel(midi);
+        if (this.settings.fixedFingerNotes[fKey] === midi) opt.selected = true;
+        select.appendChild(opt);
+      }
+      select.addEventListener('change', () => {
+        const nextMidi = Number(select.value);
+        this.settings.fixedFingerNotes[fKey] = nextMidi;
+        this.mapper.setFixedFingerNote(fKey, nextMidi);
+        this.persistSettings();
+      });
+
+      row.append(label, select);
+      this.fixedFingerContainer.appendChild(row);
+    }
   }
 
   private renderSurfacesUI(): void {
@@ -462,6 +520,26 @@ class TouchToneApp {
       const next = btnSustain.getAttribute('aria-pressed') !== 'true';
       btnSustain.setAttribute('aria-pressed', String(next));
       this.audio.setSustainPedal(next);
+    });
+
+    document.querySelectorAll('.mode-chips .chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = (btn as HTMLElement).dataset.mode as InteractionMode | undefined;
+        if (!m || !(m in INTERACTION_MODE_META)) return;
+        this.settings.interactionMode = m;
+        this.dispatchNoteEvents(this.mapper.setInteractionMode(m, performance.now()));
+        this.syncSettingsUI();
+        this.persistSettings();
+        this.showToast(`${INTERACTION_MODE_META[m].label}: ${INTERACTION_MODE_META[m].description}`);
+      });
+    });
+
+    document.getElementById('btn-reset-fixed-notes')?.addEventListener('click', () => {
+      this.settings.fixedFingerNotes = { ...DEFAULT_FIXED_FINGER_NOTES };
+      this.mapper.setFixedFingerNotes(this.settings.fixedFingerNotes);
+      this.renderFixedFingerEditor();
+      this.persistSettings();
+      this.showToast('Fixed Finger assignments reset to default C4-G4 / C5-G5.');
     });
 
     const btnDebug = document.getElementById('btn-telemetry-toggle')!;
@@ -1212,6 +1290,14 @@ class TouchToneApp {
 
           const tPipe = performance.now();
           const tips = this.tracker.update(frame);
+          this.latestAmbiguousFingers = detectFingerCollisions(
+            tips.map((tip) => ({
+              sourceKey: tip.fingerId.stableKey,
+              position: tip.position,
+              confidence: tip.confidence
+            }))
+          );
+
           const { events, statuses } = this.contactEngine.processFrame(
             tips,
             activeTransformer,
@@ -1219,9 +1305,28 @@ class TouchToneApp {
           );
           this.latestStatuses = statuses;
 
+          this.latestTargetMidi.clear();
+          for (const st of statuses) {
+            if (st.state === 'LOST_TRACKING') continue;
+            const held = this.mapper.activeNoteForFinger(st.fingerId.stableKey);
+            if (held !== null) {
+              this.latestTargetMidi.set(st.fingerId.stableKey, held);
+            } else if (st.keyboardPosition) {
+              const target = this.mapper.resolveTargetMidi(
+                st.fingerId.stableKey,
+                st.keyboardPosition.x,
+                st.keyboardPosition.y
+              );
+              if (target !== null) this.latestTargetMidi.set(st.fingerId.stableKey, target);
+            }
+          }
+
           const noteEvents: PianoNoteEvent[] = [];
           for (const ev of events) {
             if (ev.type === 'contactStart') {
+              if (this.latestAmbiguousFingers.has(ev.fingerId.stableKey)) {
+                continue;
+              }
               noteEvents.push(
                 ...this.mapper.onPressed(
                   ev.fingerId.stableKey,
@@ -1279,8 +1384,13 @@ class TouchToneApp {
           transformer: activeTransformer,
           keyboard: this.mapper.getKeyboard(),
           activeNotes: this.mapper.getActiveMidiNotes(),
+          noteOwners: this.mapper.getNoteOwnerMap(),
+          interactionMode: this.settings.interactionMode,
+          fixedFingerNotes: this.settings.fixedFingerNotes,
           hands: this.latestHands,
           fingerStatuses: this.latestStatuses,
+          ambiguousFingers: this.latestAmbiguousFingers,
+          fingerTargetMidi: this.latestTargetMidi,
           isCalibrating: this.isCalibrating,
           isLocked: this.settings.keyboardLocked,
           trackingState: trackStatus.state,
@@ -1288,6 +1398,7 @@ class TouchToneApp {
           draggingCornerIndex: this.draggingCornerIndex,
           showLabels: this.settings.showLabels,
           showSkeleton: this.settings.showSkeleton,
+          showDebugOverlay: this.showTelemetry,
           hasCamera: this.hasCamera
         },
         this.lastViewportRect
@@ -1313,6 +1424,7 @@ class TouchToneApp {
     this.metricInf.textContent = this.lastInferenceMs.toFixed(1);
     this.metricLat.textContent = (this.lastInferenceMs + this.lastPipelineMs).toFixed(1);
     this.metricVoices.textContent = String(this.audio.getActiveVoiceCount());
+    this.metricMode.textContent = this.settings.interactionMode;
     this.metricTrack.textContent = `${t.state} ${Math.round(t.confidence * 100)}% (${t.inliers}/${t.totalFeatures})`;
 
     const leftPresence = this.tracker.getHandPresence('LEFT');
@@ -1323,11 +1435,21 @@ class TouchToneApp {
     ];
 
     const fingerBadges = this.latestStatuses.map((s) => {
-      const bg = CONTACT_STATE_COLORS[s.state];
-      const side = s.fingerId.handSide === 'LEFT' ? 'L' : 'R';
-      const finger = s.fingerId.fingerType[0];
-      const rt = s.retriggerCount > 0 ? `×${s.retriggerCount}` : '';
-      return `<span class="finger-badge" style="background:${bg}">${side}${finger}:${STATE_SHORT[s.state]}${rt}</span>`;
+      const fKey = s.fingerId.stableKey;
+      const isAmbiguous = this.latestAmbiguousFingers.has(fKey);
+      const owned = this.mapper.activeNoteForFinger(fKey);
+      const target = this.latestTargetMidi.get(fKey);
+      const noteText =
+        owned !== null
+          ? `→${midiToNoteLabel(owned)}*`
+          : target !== undefined
+            ? `→${midiToNoteLabel(target)}`
+            : '';
+      const conf = `${Math.round(s.contactConfidence * 100)}%`;
+      const bg = isAmbiguous ? '#f59e0b' : owned !== null ? getFingerColor(fKey) : CONTACT_STATE_COLORS[s.state];
+      const amb = isAmbiguous ? ' ambiguous' : '';
+      const ambTag = isAmbiguous ? '!' : '';
+      return `<span class="finger-badge${amb}" style="background:${bg}">${getFingerShortLabel(fKey)}:${STATE_SHORT[s.state]} ${conf}${noteText}${ambTag}</span>`;
     });
 
     this.fingerStatesEl.innerHTML = [...presenceBadges, ...fingerBadges].join('');

@@ -15,6 +15,18 @@ export interface PianoKey {
   bottom: number;
 }
 
+export interface HitTestOptions {
+  /**
+   * Fraction of a white key width reserved as an interior dead zone near vertical
+   * seams between neighboring white keys (prevents jitter-induced flips in Smart mode).
+   */
+  deadZoneFraction?: number;
+  /**
+   * Slightly expands effective key vertical/horizontal tolerance for Guided mode.
+   */
+  forgiving?: boolean;
+}
+
 const WHITE_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B'] as const;
 const WHITE_OFFSETS = [0, 2, 4, 5, 7, 9, 11] as const;
 const BLACK_AFTER_WHITE: Record<number, readonly [string, number]> = {
@@ -32,6 +44,7 @@ const BLACK_AFTER_WHITE: Record<number, readonly [string, number]> = {
 export class PianoKeyboard {
   readonly startOctave: number;
   readonly octaveCount: number;
+  readonly whiteWidth: number;
   readonly whiteKeys: PianoKey[] = [];
   readonly blackKeys: PianoKey[] = [];
   readonly keys: PianoKey[] = [];
@@ -42,6 +55,7 @@ export class PianoKeyboard {
 
     const totalWhiteKeys = this.octaveCount * 7;
     const whiteWidth = 1 / totalWhiteKeys;
+    this.whiteWidth = whiteWidth;
     const blackWidth = whiteWidth * 0.62;
     const blackHeight = 0.60;
 
@@ -93,17 +107,54 @@ export class PianoKeyboard {
   }
 
   /**
-   * Hit-tests normalized keyboard coordinates (u, v).
-   * Black keys take z-order priority over overlapping white keys.
+   * Standard hit-test on normalized keyboard coordinates (u, v).
+   * Black keys take strict z-order priority over overlapping white keys.
    */
   hitTest(u: number, v: number): PianoKey | null {
-    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    return this.hitTestWithOptions(u, v);
+  }
+
+  /**
+   * Adaptive hit-test that keeps visual geometry intact while supporting:
+   * - Small anti-jitter seam dead zones (SMART_PIANO)
+   * - Slightly more forgiving outer bounds (GUIDED_PIANO)
+   */
+  hitTestWithOptions(u: number, v: number, options?: HitTestOptions): PianoKey | null {
+    const forgiving = options?.forgiving ?? false;
+    const minU = forgiving ? -0.02 : 0;
+    const maxU = forgiving ? 1.02 : 1;
+    const minV = forgiving ? -0.04 : 0;
+    const maxV = forgiving ? 1.06 : 1;
+    if (u < minU || u > maxU || v < minV || v > maxV) return null;
+
+    const cu = clamp(u, 0, 1);
+    const cv = clamp(v, 0, 1);
+    const blackPadX = forgiving ? this.whiteWidth * 0.06 : 0;
+    const blackPadY = forgiving ? 0.03 : 0;
+
+    // Strict black-key z-order priority
     for (const k of this.blackKeys) {
-      if (u >= k.left && u <= k.right && v >= k.top && v <= k.bottom) return k;
+      if (cu >= k.left - blackPadX && cu <= k.right + blackPadX && cv >= k.top && cv <= k.bottom + blackPadY) {
+        return k;
+      }
     }
+
+    const deadZone = Math.max(0, Math.min(0.18, options?.deadZoneFraction ?? 0)) * this.whiteWidth;
     for (const k of this.whiteKeys) {
-      if (u >= k.left && u <= k.right && v >= k.top && v <= k.bottom) return k;
+      if (cu >= k.left && cu <= k.right && cv >= k.top && cv <= k.bottom) {
+        // Reject ambiguous presses directly inside the seam dead zone between two white keys
+        if (deadZone > 0) {
+          const distLeft = cu - k.left;
+          const distRight = k.right - cu;
+          const isOuterEdge = k.left <= 1e-6 || k.right >= 1 - 1e-6;
+          if (!isOuterEdge && (distLeft < deadZone || distRight < deadZone)) {
+            return null;
+          }
+        }
+        return k;
+      }
     }
+
     return null;
   }
 

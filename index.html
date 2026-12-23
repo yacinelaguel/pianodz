@@ -150,6 +150,12 @@
 
       <!-- Slim Bottom Quick Controls Bar -->
       <footer id="bottom-hud" class="hud-bar bottom-hud hidden">
+        <div class="hud-group mode-chips" role="group" aria-label="Interaction Mode">
+          <button class="chip active" data-mode="SMART_PIANO" title="Smart Piano — sticky ownership">Smart</button>
+          <button class="chip" data-mode="FIXED_FINGER" title="Fixed Finger — assigned note per finger">Fixed</button>
+          <button class="chip" data-mode="GUIDED_PIANO" title="Guided Piano — forgiving &amp; color-coded">Guided</button>
+        </div>
+
         <div class="hud-group voice-chips" role="group" aria-label="Piano Voice">
           <button class="chip active" data-voice="0">Grand</button>
           <button class="chip" data-voice="1">Upright</button>
@@ -162,13 +168,14 @@
         </div>
       </footer>
 
-      <!-- Live Debug / 6-State Telemetry Strip -->
+      <!-- Live Debug / Finger Identity & Ownership Telemetry Strip -->
       <aside id="telemetry-strip" class="telemetry-strip hidden" aria-label="Telemetry">
         <div class="telemetry-metrics">
           <span><b id="metric-fps">0</b> FPS</span>
           <span><b id="metric-inf">0.0</b> ms inf</span>
           <span><b id="metric-lat">0.0</b> ms total</span>
           <span><b id="metric-voices">0</b> voices</span>
+          <span><b id="metric-mode">SMART_PIANO</b></span>
           <span><b id="metric-track">UNTRACKED</b></span>
         </div>
         <div id="finger-states" class="finger-states"></div>
@@ -190,6 +197,17 @@
             <div id="drawer-surfaces-list" class="recordings-list">
               <p class="empty-msg">No saved surfaces yet. Open Calibrate and tap Save.</p>
             </div>
+          </section>
+
+          <section class="control-section">
+            <div class="section-head">
+              <h3>Fixed Finger Mode</h3>
+              <button id="btn-reset-fixed-notes" type="button" class="link-btn">Reset</button>
+            </div>
+            <p class="empty-msg">
+              Assign a dedicated note to each finger when playing in <strong>Fixed</strong> mode.
+            </p>
+            <div id="fixed-finger-assignments" class="fixed-finger-grid"></div>
           </section>
 
           <section class="control-section">

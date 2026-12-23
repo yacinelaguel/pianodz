@@ -1,3 +1,8 @@
+import {
+  getFingerColor,
+  getFingerShortLabel,
+  type InteractionMode
+} from '../core/interactionMode';
 import { type Point2D } from '../core/models';
 import { SurfaceTransformer, getCorners } from '../core/homography';
 import { PianoKeyboard, type PianoKey } from '../core/pianoKeyboard';
@@ -29,8 +34,13 @@ export interface RenderOptions {
   transformer: SurfaceTransformer;
   keyboard: PianoKeyboard;
   activeNotes: ReadonlySet<number>;
+  noteOwners: ReadonlyMap<number, readonly string[]>;
+  interactionMode: InteractionMode;
+  fixedFingerNotes: Record<string, number>;
   hands: readonly DetectedHand[];
   fingerStatuses: readonly FingerContactStatus[];
+  ambiguousFingers: ReadonlySet<string>;
+  fingerTargetMidi: ReadonlyMap<string, number>;
   isCalibrating: boolean;
   isLocked: boolean;
   trackingState: TrackingState;
@@ -38,6 +48,7 @@ export interface RenderOptions {
   draggingCornerIndex: number | null;
   showLabels: boolean;
   showSkeleton: boolean;
+  showDebugOverlay: boolean;
   hasCamera: boolean;
 }
 
@@ -48,10 +59,6 @@ export interface VideoViewportRect {
   height: number;
 }
 
-/**
- * Computes the rendered image rectangle when using object-fit: cover,
- * ensuring normalized camera landmarks align exactly over the visible video pixels.
- */
 export function computeCoverRect(
   canvasWidth: number,
   canvasHeight: number,
@@ -129,42 +136,77 @@ export class OverlayRenderer {
     // 1. Perspective-warped dedicated digital piano keys
     this.drawPerspectiveKeyboard(opts, rect);
 
-    // 2. Calibrated quad outline & handles (bright in calibrate mode, subtle status border when playing)
+    // 2. Fixed Finger Mode assigned key dots
+    if (opts.interactionMode === 'FIXED_FINGER') {
+      this.drawFixedFingerAssignments(opts, rect);
+    }
+
+    // 3. Guided Piano Mode / Debug View target highlights & finger-to-key tether lines
+    if (opts.interactionMode === 'GUIDED_PIANO' || opts.showDebugOverlay) {
+      this.drawFingerTethers(opts, rect);
+    }
+
+    // 4. Calibrated quad outline & handles
     this.drawCalibrationQuad(opts, rect);
 
-    // 3. Hand skeleton & 6-state fingertip markers
+    // 5. Hand skeleton & per-finger identity markers
     if (opts.showSkeleton && opts.hands.length > 0) {
       this.drawHandSkeletons(opts.hands, rect);
     }
     if (opts.fingerStatuses.length > 0) {
-      this.drawFingerMarkers(opts.fingerStatuses, rect);
+      this.drawFingerMarkers(opts, rect);
     }
   }
 
   private drawPerspectiveKeyboard(opts: RenderOptions, rect: VideoViewportRect): void {
-    const { transformer, keyboard, activeNotes, showLabels, hasCamera, trackingState } = opts;
+    const {
+      transformer,
+      keyboard,
+      activeNotes,
+      noteOwners,
+      interactionMode,
+      showLabels,
+      showDebugOverlay,
+      hasCamera,
+      trackingState
+    } = opts;
     const ctx = this.ctx;
     const isDegraded = hasCamera && (trackingState === 'REACQUIRING' || trackingState === 'LOST');
     const whiteAlpha = isDegraded ? 0.56 : hasCamera ? 0.84 : 0.99;
     const blackAlpha = isDegraded ? 0.65 : hasCamera ? 0.93 : 1.0;
 
-    // Subtle felt rail strip along the top edge of the keyboard
+    // Build reverse target highlight lookup for Guided/Debug modes
+    const targetedColor = new Map<number, string>();
+    if (interactionMode === 'GUIDED_PIANO' || showDebugOverlay) {
+      for (const [fingerKey, midi] of opts.fingerTargetMidi.entries()) {
+        targetedColor.set(midi, getFingerColor(fingerKey));
+      }
+    }
+
     const railTL = transformer.keyboardToCamera({ x: 0, y: 0 });
     const railTR = transformer.keyboardToCamera({ x: 1, y: 0 });
     const railBR = transformer.keyboardToCamera({ x: 1, y: 0.032 });
     const railBL = transformer.keyboardToCamera({ x: 0, y: 0.032 });
 
-    // White keys first
+    // White keys
     for (const key of keyboard.whiteKeys) {
       const isActive = activeNotes.has(key.midiNote);
+      const owners = noteOwners.get(key.midiNote);
+      const ownerColor =
+        isActive && owners && owners.length > 0 ? getFingerColor(owners[0]) : null;
       const quad = this.projectKeyQuad(key, transformer, rect);
       if (!quad) continue;
 
       this.traceQuad(quad);
       if (isActive) {
         const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
-        g.addColorStop(0, 'rgba(125, 211, 252, 0.96)');
-        g.addColorStop(1, 'rgba(14, 165, 233, 0.92)');
+        if (ownerColor && (interactionMode === 'GUIDED_PIANO' || showDebugOverlay)) {
+          g.addColorStop(0, ownerColor);
+          g.addColorStop(1, 'rgba(14, 165, 233, 0.90)');
+        } else {
+          g.addColorStop(0, 'rgba(125, 211, 252, 0.96)');
+          g.addColorStop(1, 'rgba(14, 165, 233, 0.92)');
+        }
         ctx.fillStyle = g;
       } else {
         const g = ctx.createLinearGradient(quad[0].x, quad[0].y, quad[3].x, quad[3].y);
@@ -176,8 +218,9 @@ export class OverlayRenderer {
       }
       ctx.fill();
 
-      ctx.lineWidth = isActive ? 2.2 : 1.1;
-      ctx.strokeStyle = isActive ? '#e0f2fe' : 'rgba(15, 23, 42, 0.55)';
+      const tColor = !isActive ? targetedColor.get(key.midiNote) : undefined;
+      ctx.lineWidth = isActive ? 2.4 : tColor ? 2.2 : 1.1;
+      ctx.strokeStyle = isActive ? '#e0f2fe' : tColor ?? 'rgba(15, 23, 42, 0.55)';
       ctx.stroke();
 
       if (showLabels) {
@@ -187,7 +230,10 @@ export class OverlayRenderer {
         });
         if (labelPos) {
           const p = normToCanvas(labelPos, rect);
-          const fontSize = Math.max(10, Math.min(18, Math.round((rect.width / (keyboard.whiteKeys.length || 14)) * 0.3)));
+          const fontSize = Math.max(
+            10,
+            Math.min(18, Math.round((rect.width / (keyboard.whiteKeys.length || 14)) * 0.3))
+          );
           ctx.font = `${key.noteName === 'C' ? '700' : '600'} ${fontSize}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
@@ -195,11 +241,16 @@ export class OverlayRenderer {
           ctx.fillText(key.noteName === 'C' ? key.label : key.noteName, p.x, p.y);
         }
       }
+
+      if (isActive && owners && owners.length > 0 && (interactionMode !== 'SMART_PIANO' || showDebugOverlay)) {
+        this.drawOwnerBadge(key, owners, transformer, rect, 0.72);
+      }
     }
 
     // Black keys on top (strict z-order priority)
     for (const key of keyboard.blackKeys) {
       const isActive = activeNotes.has(key.midiNote);
+      const owners = noteOwners.get(key.midiNote);
       const quad = this.projectKeyQuad(key, transformer, rect);
       if (!quad) continue;
 
@@ -218,14 +269,20 @@ export class OverlayRenderer {
       }
       ctx.fill();
 
-      ctx.lineWidth = isActive ? 2 : 1;
-      ctx.strokeStyle = isActive ? '#dcfce7' : 'rgba(255, 255, 255, 0.18)';
+      const tColor = !isActive ? targetedColor.get(key.midiNote) : undefined;
+      ctx.lineWidth = isActive ? 2.2 : tColor ? 2.0 : 1;
+      ctx.strokeStyle = isActive ? '#dcfce7' : tColor ?? 'rgba(255, 255, 255, 0.18)';
       ctx.stroke();
 
-      // Subtle glossy bottom bevel on black keys
       if (!isActive) {
-        const b1 = transformer.keyboardToCamera({ x: key.left + (key.right - key.left) * 0.15, y: key.bottom - 0.045 });
-        const b2 = transformer.keyboardToCamera({ x: key.right - (key.right - key.left) * 0.15, y: key.bottom - 0.045 });
+        const b1 = transformer.keyboardToCamera({
+          x: key.left + (key.right - key.left) * 0.15,
+          y: key.bottom - 0.045
+        });
+        const b2 = transformer.keyboardToCamera({
+          x: key.right - (key.right - key.left) * 0.15,
+          y: key.bottom - 0.045
+        });
         if (b1 && b2) {
           const p1 = normToCanvas(b1, rect);
           const p2 = normToCanvas(b2, rect);
@@ -236,15 +293,116 @@ export class OverlayRenderer {
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
           ctx.stroke();
         }
+      } else if (owners && owners.length > 0 && (interactionMode !== 'SMART_PIANO' || showDebugOverlay)) {
+        this.drawOwnerBadge(key, owners, transformer, rect, 0.44);
       }
     }
 
-    // Crisp red acoustic felt strip along top of keys
+    // Acoustic felt rail strip
     if (railTL && railTR && railBR && railBL) {
       this.traceQuad([railTL, railTR, railBR, railBL].map((p) => normToCanvas(p, rect)));
       ctx.fillStyle = isDegraded ? 'rgba(239, 68, 68, 0.65)' : 'rgba(153, 27, 27, 0.78)';
       ctx.fill();
     }
+  }
+
+  private drawOwnerBadge(
+    key: PianoKey,
+    owners: readonly string[],
+    transformer: SurfaceTransformer,
+    rect: VideoViewportRect,
+    yNorm: number
+  ): void {
+    const pos = transformer.keyboardToCamera({ x: (key.left + key.right) * 0.5, y: yNorm });
+    if (!pos) return;
+    const p = normToCanvas(pos, rect);
+    const label = owners.map((o) => getFingerShortLabel(o)).join('+');
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.font = '700 9px system-ui, -apple-system, sans-serif';
+    const w = Math.max(18, label.length * 6 + 8);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+    ctx.strokeStyle = getFingerColor(owners[0]);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(p.x - w / 2, p.y - 8, w, 16, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(label, p.x, p.y + 0.5);
+    ctx.restore();
+  }
+
+  private drawFixedFingerAssignments(opts: RenderOptions, rect: VideoViewportRect): void {
+    const { keyboard, transformer, fixedFingerNotes } = opts;
+    const ctx = this.ctx;
+    const grouped = new Map<number, string[]>();
+    for (const [fKey, midi] of Object.entries(fixedFingerNotes)) {
+      const list = grouped.get(midi) ?? [];
+      list.push(fKey);
+      grouped.set(midi, list);
+    }
+
+    for (const [midi, fKeys] of grouped.entries()) {
+      const key = keyboard.keyByMidi(midi);
+      if (!key) continue;
+      const yAnchor = key.color === 'BLACK' ? 0.25 : 0.64;
+      fKeys.forEach((fKey, idx) => {
+        const offsetY = idx * 0.085;
+        const pos = transformer.keyboardToCamera({
+          x: (key.left + key.right) * 0.5,
+          y: Math.min(0.78, yAnchor + offsetY)
+        });
+        if (!pos) return;
+        const p = normToCanvas(pos, rect);
+        const color = getFingerColor(fKey);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#020617';
+        ctx.stroke();
+        ctx.font = '700 8px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#020617';
+        ctx.fillText(getFingerShortLabel(fKey), p.x, p.y + 0.5);
+        ctx.restore();
+      });
+    }
+  }
+
+  private drawFingerTethers(opts: RenderOptions, rect: VideoViewportRect): void {
+    const ctx = this.ctx;
+    ctx.save();
+    for (const status of opts.fingerStatuses) {
+      if (status.state === 'LOST_TRACKING') continue;
+      const targetMidi = opts.fingerTargetMidi.get(status.fingerId.stableKey);
+      if (targetMidi === undefined) continue;
+      const key = opts.keyboard.keyByMidi(targetMidi);
+      if (!key) continue;
+      const keyCenter = opts.transformer.keyboardToCamera({
+        x: (key.left + key.right) * 0.5,
+        y: key.color === 'BLACK' ? 0.35 : 0.68
+      });
+      if (!keyCenter) continue;
+
+      const pa = normToCanvas(status.cameraPosition, rect);
+      const pb = normToCanvas(keyCenter, rect);
+      ctx.beginPath();
+      ctx.moveTo(pa.x, pa.y);
+      ctx.lineTo(pb.x, pb.y);
+      ctx.strokeStyle = getFingerColor(status.fingerId.stableKey);
+      ctx.globalAlpha = status.state === 'PRESSED' ? 0.85 : 0.38;
+      ctx.lineWidth = status.state === 'PRESSED' ? 2.5 : 1.5;
+      ctx.setLineDash(status.state === 'PRESSED' ? [] : [4, 4]);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   private drawCalibrationQuad(opts: RenderOptions, rect: VideoViewportRect): void {
@@ -340,22 +498,26 @@ export class OverlayRenderer {
     ctx.restore();
   }
 
-  private drawFingerMarkers(
-    statuses: readonly FingerContactStatus[],
-    rect: VideoViewportRect
-  ): void {
+  private drawFingerMarkers(opts: RenderOptions, rect: VideoViewportRect): void {
     const ctx = this.ctx;
-    for (const status of statuses) {
+    const useIdentityColors = opts.interactionMode !== 'SMART_PIANO' || opts.showDebugOverlay;
+    for (const status of opts.fingerStatuses) {
       if (status.state === 'LOST_TRACKING') continue;
       const p = normToCanvas(status.cameraPosition, rect);
-      const color = CONTACT_STATE_COLORS[status.state];
+      const key = status.fingerId.stableKey;
+      const isAmbiguous = opts.ambiguousFingers.has(key);
+      const color = isAmbiguous
+        ? '#f59e0b'
+        : useIdentityColors
+          ? getFingerColor(key)
+          : CONTACT_STATE_COLORS[status.state];
       const isPressed = status.state === 'PRESSED';
-      const r = isPressed ? 11 : status.state === 'CONTACT_CANDIDATE' ? 8.5 : 6;
+      const r = isPressed ? 11 : status.state === 'CONTACT_CANDIDATE' ? 8.5 : 6.5;
 
-      if (isPressed) {
+      if (isPressed || isAmbiguous) {
         ctx.beginPath();
         ctx.arc(p.x, p.y, 20, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
+        ctx.fillStyle = isAmbiguous ? 'rgba(245, 158, 11, 0.25)' : 'rgba(34, 197, 94, 0.22)';
         ctx.fill();
       }
 
@@ -366,6 +528,14 @@ export class OverlayRenderer {
       ctx.lineWidth = 2;
       ctx.strokeStyle = '#0f172a';
       ctx.stroke();
+
+      if (useIdentityColors) {
+        ctx.font = '700 8px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#020617';
+        ctx.fillText(getFingerShortLabel(key), p.x, p.y + 0.5);
+      }
     }
   }
 
