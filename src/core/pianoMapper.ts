@@ -128,6 +128,36 @@ export class PianoMapper {
     return [];
   }
 
+  /**
+   * Returns the MIDI note currently owned by a finger/source key, or null if inactive.
+   */
+  activeNoteForFinger(sourceKey: string): number | null {
+    return this.ownerToMidi.get(sourceKey) ?? null;
+  }
+
+  /**
+   * Supports optional Legato Mode: when an already-pressed finger moves smoothly
+   * onto a different neighboring key, release the previous key and trigger the new one.
+   */
+  onFingerMovedLegato(
+    sourceKey: string,
+    u: number,
+    v: number,
+    velocity: number,
+    timestampMs: number,
+    fingerId?: FingerId
+  ): PianoNoteEvent[] {
+    const prevMidi = this.ownerToMidi.get(sourceKey);
+    if (prevMidi === undefined) return [];
+    const key = this.keyboard.hitTest(u, v);
+    if (!key || key.midiNote === prevMidi) return [];
+
+    return [
+      ...this.onReleased(sourceKey, timestampMs, fingerId),
+      ...this.onPressed(sourceKey, u, v, velocity, timestampMs, fingerId)
+    ];
+  }
+
   releaseAll(timestampMs: number): PianoNoteEvent[] {
     if (this.keyHoldCount.size === 0) return [];
     const events: PianoNoteEvent[] = [];
